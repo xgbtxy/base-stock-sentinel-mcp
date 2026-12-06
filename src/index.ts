@@ -1,0 +1,441 @@
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { buildMultiplierRadar } from "./core/analytics.js";
+import { fetchB20Catalog } from "./core/coinbase.js";
+import { READ_ONLY_DISCLAIMER } from "./core/types.js";
+import { prefersHtml, renderTerminalHtml } from "./terminal.js";
+import {
+  buildServer,
+  isPaidTool,
+  PRICES,
+  runPaidTool,
+  SERVICE_VERSION,
+  TOOL_DESCRIPTIONS,
+  type PaidTool,
+} from "./tools.js";
+import {
+  buildRequirements,
+  isFreeDryRun,
+  isValidAddress,
+  paymentRequiredResponse,
+  PLACEHOLDER_PAY_TO,
+  USDC_BASE,
+  usdToAtomic,
+  verifyPayment,
+  type X402Env,
+} from "./x402.js";
+
+const API_ROUTES: Record<string, PaidTool> = {
+  "/api/stock-inspect": "stock_inspect",
+  "/api/stock-compare": "stock_compare",
+  "/api/multiplier-radar": "multiplier_radar",
+};
+
+export type Env = X402Env & { CONTACT_EMAIL?: string };
+
+interface RpcCall {
+  method?: string;
+  params?: { name?: string; arguments?: { sample?: unknown } };
+}
+
+/** Returns the paid tool name an MCP JSON-RPC request would invoke, or null if free. */
+function paidToolOf(body: unknown): PaidTool | null {
+  const calls: RpcCall[] = Array.isArray(body) ? body : [body as RpcCall];
+  for (const c of calls) {
+    if (c?.method === "tools/call" && isPaidTool(c.params?.name) && c.params?.arguments?.sample !== true) {
+      return c.params!.name as PaidTool;
+    }
+  }
+  return null;
+}
+
+export const CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Accept, Mcp-Session-Id, PAYMENT-SIGNATURE, X-PAYMENT",
+  "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE, Mcp-Session-Id",
+};
+
+function withCors(res: Response): Response {
+  const h = new Headers(res.headers);
+  for (const [k, v] of Object.entries(CORS_HEADERS)) h.set(k, v);
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
+}
+
+export function discoveryManifest(env: Env) {
+  return {
+    x402Version: 2,
+    service: "base-stock-sentinel-mcp",
+    network: env.NETWORK || "eip155:8453",
+    asset: USDC_BASE,
+    payTo: isValidAddress(env.PAY_TO) ? env.PAY_TO : PLACEHOLDER_PAY_TO,
+    mcpEndpoint: "/mcp",
+    facilitator: (env.FACILITATOR_URL || "https://x402.org/facilitator").replace(/\/$/, ""),
+    freeDryRun: isFreeDryRun(env),
+    tools: (Object.keys(PRICES) as PaidTool[]).map((name) => ({
+      name,
+      description: TOOL_DESCRIPTIONS[name],
+      priceUsd: PRICES[name],
+      priceAtomic: usdToAtomic(PRICES[name]),
+      sampleArguments: { sample: true },
+    })),
+  };
+}
+
+const API_SCHEMAS: Record<PaidTool, { req: unknown; res: unknown }> = {
+  stock_inspect: {
+    req: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          description: "Base B20 tokenized stock ticker (e.g. NVDAc, GOOGLc, MSTRc) or 0x contract address",
+        },
+        demo: {
+          type: "boolean",
+          description: "Optional: use built-in deterministic 5-stock fixture dataset",
+        },
+      },
+      required: ["query"],
+    },
+    res: {
+      type: "object",
+      properties: {
+        schemaVersion: { type: "string" },
+        dataSource: { type: "string" },
+        token: { type: "object" },
+        pricing: { type: "object" },
+        liquidity: { type: "object" },
+        slippage: { type: "object" },
+        risk: { type: "object" },
+        routing: { type: "object" },
+        pools: { type: "array", items: { type: "object" } },
+        decisionDigest: { type: "string" },
+        disclaimer: { type: "string" },
+      },
+      required: ["token", "pricing", "liquidity", "slippage", "risk", "routing", "decisionDigest"],
+    },
+  },
+  stock_compare: {
+    req: {
+      type: "object",
+      properties: {
+        queries: {
+          type: "array",
+          minItems: 2,
+          maxItems: 5,
+          items: { type: "string", minLength: 1, maxLength: 64 },
+          description: "2 to 5 Base B20 tickers or 0x contract addresses to compare side-by-side",
+        },
+        demo: {
+          type: "boolean",
+          description: "Optional: use built-in deterministic 5-stock fixture dataset",
+        },
+      },
+      required: ["queries"],
+    },
+    res: {
+      type: "object",
+      properties: {
+        schemaVersion: { type: "string" },
+        count: { type: "integer" },
+        ranked: { type: "array", items: { type: "object" } },
+        recommendedRoute: { type: ["object", "null"] },
+        noSafePick: { type: "boolean" },
+        highestRiskWarning: { type: "object" },
+        comparisonDigest: { type: "string" },
+        disclaimer: { type: "string" },
+      },
+      required: ["count", "ranked", "noSafePick", "highestRiskWarning", "comparisonDigest"],
+    },
+  },
+  multiplier_radar: {
+    req: {
+      type: "object",
+      properties: {
+        only_adjusted: {
+          type: "boolean",
+          description: "If true, return only B20 stocks with corporate-action multiplier != 1",
+        },
+        min_drift_bps: {
+          type: "number",
+          minimum: 0,
+          description: "Minimum multiplier drift in basis points",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 100,
+          description: "Max B20 tokens to return (default 25)",
+        },
+        search: {
+          type: "string",
+          maxLength: 64,
+          description: "Optional ticker, issuer name, or ISIN substring filter",
+        },
+        demo: {
+          type: "boolean",
+          description: "Optional: use built-in deterministic 5-stock fixture dataset",
+        },
+      },
+    },
+    res: {
+      type: "object",
+      properties: {
+        schemaVersion: { type: "string" },
+        dataSource: { type: "string" },
+        summary: { type: "object" },
+        items: { type: "array", items: { type: "object" } },
+        topSupplyLeaders: { type: "array", items: { type: "object" } },
+        disclaimer: { type: "string" },
+      },
+      required: ["summary", "items", "topSupplyLeaders"],
+    },
+  },
+};
+
+export function openApiSpec(origin: string, env: Env) {
+  const paths: Record<string, unknown> = {};
+  for (const [path, tool] of Object.entries(API_ROUTES)) {
+    const amount = Number(PRICES[tool]).toFixed(6);
+    paths[path] = {
+      post: {
+        operationId: tool,
+        summary: TOOL_DESCRIPTIONS[tool],
+        tags: ["Base B20 Stocks", "DeFi Analytics", "MCP"],
+        "x-payment-info": {
+          price: { mode: "fixed", currency: "USD", amount },
+          protocols: [{ x402: {} }],
+        },
+        requestBody: {
+          required: true,
+          content: { "application/json": { schema: API_SCHEMAS[tool].req } },
+        },
+        responses: {
+          "200": {
+            description: "Successful Base B20 analytics JSON response",
+            content: { "application/json": { schema: API_SCHEMAS[tool].res } },
+          },
+          "402": { description: "Payment Required (x402 v2 Base USDC)" },
+        },
+      },
+    };
+  }
+
+  return {
+    openapi: "3.1.0",
+    info: {
+      title: "base-stock-sentinel-mcp",
+      version: SERVICE_VERSION,
+      description:
+        "Autonomous Base B20 tokenized-stock due diligence, corporate-action multiplier drift & DEX liquidity routing MCP + x402 v2 Base-USDC API. Read-only analytics; zero private keys; not investment advice.",
+      "x-guidance":
+        "Call POST /api/stock-inspect ($0.01), POST /api/stock-compare ($0.02), or POST /api/multiplier-radar ($0.01) using x402 Base USDC, or append ?sample=true for a free offline sample. Browse the free catalog at GET /api/catalog or connect MCP clients to POST /mcp.",
+      contact: { email: env.CONTACT_EMAIL || "xgbtxy@users.noreply.github.com" },
+    },
+    servers: [{ url: origin }],
+    paths,
+  };
+}
+
+async function gatePayment(
+  request: Request,
+  env: Env,
+  tool: PaidTool,
+  fetcher: typeof fetch,
+): Promise<{ blocked: Response } | { settle: (() => Promise<Record<string, unknown> | null>) | null }> {
+  if (isFreeDryRun(env)) return { settle: null };
+  const req = buildRequirements(env, PRICES[tool], request.url, `base-stock-sentinel-mcp tool ${tool}`);
+  if (!request.headers.get("PAYMENT-SIGNATURE") && !request.headers.get("X-PAYMENT")) {
+    return { blocked: paymentRequiredResponse(req) };
+  }
+  const v = await verifyPayment(env, request.headers, req, fetcher);
+  if (!v.ok) return { blocked: paymentRequiredResponse(req, v.error) };
+  return { settle: v.settle };
+}
+
+async function attachSettlement(
+  res: Response,
+  settle: (() => Promise<Record<string, unknown> | null>) | null,
+): Promise<Response> {
+  if (!settle) return res;
+  const r = await settle();
+  if (!r) return res;
+  const h = new Headers(res.headers);
+  h.set("PAYMENT-RESPONSE", btoa(JSON.stringify(r)));
+  return new Response(res.body, { status: res.status, headers: h });
+}
+
+export async function handle(request: Request, env: Env, fetcher: typeof fetch = fetch): Promise<Response> {
+  return withCors(await route(request, env, fetcher));
+}
+
+async function route(request: Request, env: Env, fetcher: typeof fetch): Promise<Response> {
+  const url = new URL(request.url);
+  if (request.method === "OPTIONS") return new Response(null, { status: 204 });
+
+  if (url.pathname === "/favicon.ico") {
+    return new Response(
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#0052ff"/><text x="32" y="41" font-size="22" font-weight="bold" text-anchor="middle" fill="#ffffff" font-family="monospace">B20</text></svg>`,
+      { status: 200, headers: { "content-type": "image/svg+xml", "cache-control": "public, max-age=86400" } },
+    );
+  }
+
+  if (url.pathname === "/.well-known/x402") return Response.json(discoveryManifest(env));
+  if (url.pathname === "/openapi.json") return Response.json(openApiSpec(url.origin, env));
+
+  if (url.pathname === "/llms.txt") {
+    const lines = [
+      `# base-stock-sentinel-mcp (v${SERVICE_VERSION})`,
+      "",
+      "> Autonomous Base B20 tokenized-stock due diligence, corporate-action multiplier drift & DEX liquidity routing server settled in Base USDC (eip155:8453) via x402 v2.",
+      "",
+      `- Interactive Terminal (HTML via Accept: text/html): ${url.origin}/`,
+      `- Free B20 Catalog (supports ?demo=1): ${url.origin}/api/catalog`,
+      `- Streamable HTTP MCP Endpoint: ${url.origin}/mcp`,
+      `- Discovery Manifest: ${url.origin}/.well-known/x402`,
+      `- OpenAPI 3.1 Spec: ${url.origin}/openapi.json`,
+      "",
+      "## Paid Tools (Base USDC via x402 v2)",
+      ...(Object.keys(PRICES) as PaidTool[]).map(
+        (t) => `- \`${t}\` ($${PRICES[t]} USDC): ${TOOL_DESCRIPTIONS[t]}`,
+      ),
+      "",
+      "## REST Routes (POST)",
+      ...Object.entries(API_ROUTES).map(
+        ([path, tool]) => `- \`POST ${path}\` -> \`${tool}\` ($${PRICES[tool]} USDC)`,
+      ),
+      "",
+      "Pass `{\"sample\": true}` in MCP `tools/call` or `?sample=true` on POST `/api/*` routes for a free offline sample.",
+      "",
+      `Disclaimer: ${READ_ONLY_DISCLAIMER}`,
+    ];
+    return new Response(lines.join("\n"), {
+      status: 200,
+      headers: { "content-type": "text/plain; charset=utf-8" },
+    });
+  }
+
+  if (url.pathname === "/" && prefersHtml(request)) {
+    return new Response(renderTerminalHtml(url.origin, env), {
+      status: 200,
+      headers: { "content-type": "text/html; charset=utf-8", vary: "Accept" },
+    });
+  }
+
+  if (url.pathname === "/" || url.pathname === "/health") {
+    return Response.json(
+      {
+        name: "base-stock-sentinel-mcp",
+        version: SERVICE_VERSION,
+        mcp: "/mcp",
+        openapi: "/openapi.json",
+        catalog: "/api/catalog",
+        prices_usdc: PRICES,
+        free_dry_run: isFreeDryRun(env),
+        read_only: true,
+      },
+      url.pathname === "/" ? { headers: { vary: "Accept" } } : undefined,
+    );
+  }
+
+  if (url.pathname === "/api/catalog") {
+    if (request.method !== "GET") {
+      return new Response("method not allowed", { status: 405, headers: { allow: "GET, OPTIONS" } });
+    }
+    const demo = url.searchParams.get("demo") === "1" || url.searchParams.get("demo") === "true";
+    const onlyAdjusted = url.searchParams.get("only_adjusted") === "true";
+    const search = url.searchParams.get("search") ?? "";
+    const catalog = await fetchB20Catalog({ demo }, fetcher);
+    const radar = buildMultiplierRadar(catalog.tokens, catalog.chain, catalog.dataSource, {
+      onlyAdjusted,
+      search,
+      limit: 100,
+    });
+    return Response.json({
+      schemaVersion: radar.schemaVersion,
+      generatedAt: radar.generatedAt,
+      dataSource: catalog.dataSource,
+      protocol: catalog.chain,
+      total: radar.summary.totalCatalogTokens,
+      matched: radar.summary.matchedCount,
+      adjustedCount: radar.summary.adjustedCount,
+      maxDriftBps: radar.summary.maxDriftBps,
+      tokens: radar.items,
+      disclaimer: READ_ONLY_DISCLAIMER,
+    });
+  }
+
+  const apiTool = API_ROUTES[url.pathname];
+  if (apiTool) {
+    if (request.method !== "POST") {
+      return new Response("method not allowed", { status: 405, headers: { allow: "POST, OPTIONS" } });
+    }
+    const sampleQuery = url.searchParams.get("sample") === "true";
+    let settle: (() => Promise<Record<string, unknown> | null>) | null = null;
+    if (!sampleQuery) {
+      const gate = await gatePayment(request, env, apiTool, fetcher);
+      if ("blocked" in gate) return gate.blocked;
+      settle = gate.settle;
+    }
+
+    let body: Record<string, unknown> = {};
+    try {
+      const raw = await request.text();
+      if (raw.trim()) {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return Response.json({ error: "request body must be a JSON object" }, { status: 400 });
+        }
+        body = parsed as Record<string, unknown>;
+      }
+    } catch {
+      return Response.json({ error: "invalid JSON body" }, { status: 400 });
+    }
+
+    let out: unknown;
+    try {
+      out = await runPaidTool(apiTool, sampleQuery ? { ...body, sample: true } : body, fetcher);
+    } catch (err) {
+      return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 400 });
+    }
+    return attachSettlement(Response.json(out), settle);
+  }
+
+  if (url.pathname !== "/mcp") return new Response("not found", { status: 404 });
+  if (request.method !== "POST") {
+    return new Response("method not allowed", { status: 405, headers: { allow: "POST, OPTIONS" } });
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = await request.clone().json();
+  } catch {
+    return Response.json(
+      { jsonrpc: "2.0", error: { code: -32700, message: "Parse error" }, id: null },
+      { status: 400 },
+    );
+  }
+
+  let settle: (() => Promise<Record<string, unknown> | null>) | null = null;
+  const tool = paidToolOf(parsed);
+  if (tool) {
+    const gate = await gatePayment(request, env, tool, fetcher);
+    if ("blocked" in gate) return gate.blocked;
+    settle = gate.settle;
+  }
+
+  const server = buildServer(fetcher);
+  const transport = new WebStandardStreamableHTTPServerTransport({
+    sessionIdGenerator: undefined,
+    enableJsonResponse: true,
+  });
+  await server.connect(transport);
+  const res = await transport.handleRequest(request);
+  return attachSettlement(res, settle);
+}
+
+export default {
+  fetch: (req: Request, env: Env) => handle(req, env),
+};

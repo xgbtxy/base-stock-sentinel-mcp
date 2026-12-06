@@ -1,0 +1,201 @@
+import { BASE_CHAIN_FIXTURE, FIXTURE_TOKENS } from "./fixtures.js";
+import type { B20ChainConfig, B20Token, DataSourceMode } from "./types.js";
+
+export const COINBASE_B20_TOKENS_URL = "https://api.coinbase.com/v1/tokenized-stocks";
+export const COINBASE_B20_CHAINS_URL = "https://api.coinbase.com/v1/tokenized-stocks/chains";
+
+const CACHE_TTL_MS = 5 * 60 * 1000;
+const FETCH_TIMEOUT_MS = 8_000;
+const USER_AGENT = "base-stock-sentinel-mcp/0.1.0 (+https://github.com/xgbtxy/base-stock-sentinel-mcp)";
+
+interface CatalogCacheEntry {
+  fetchedAt: number;
+  tokens: B20Token[];
+  chain: B20ChainConfig;
+}
+
+let catalogCache: CatalogCacheEntry | null = null;
+
+export function clearCoinbaseCache(): void {
+  catalogCache = null;
+}
+
+function toFiniteNumber(val: unknown, fallback = 0): number {
+  if (typeof val === "number") return Number.isFinite(val) ? val : fallback;
+  if (typeof val === "string" && val.trim() !== "") {
+    const n = Number(val);
+    return Number.isFinite(n) ? n : fallback;
+  }
+  return fallback;
+}
+
+function normalizeToken(raw: Record<string, unknown>): B20Token | null {
+  const addr = typeof raw.contract_address === "string" ? raw.contract_address.trim() : "";
+  const symbol = typeof raw.symbol === "string" ? raw.symbol.trim() : "";
+  if (!/^0x[0-9a-fA-F]{40}$/.test(addr) || !symbol) return null;
+
+  const mult = toFiniteNumber(raw.multiplier, 1);
+  return {
+    contract_address: addr,
+    symbol,
+    name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : symbol,
+    decimals: Math.max(0, Math.min(18, Math.trunc(toFiniteNumber(raw.decimals, 8)))),
+    icon_url: typeof raw.icon_url === "string" ? raw.icon_url : "",
+    total_supply: Math.max(0, toFiniteNumber(raw.total_supply, 0)),
+    isin: typeof raw.isin === "string" ? raw.isin : "",
+    multiplier: mult > 0 ? mult : 1,
+    description: typeof raw.description === "string" ? raw.description : "",
+    first_mint_date: typeof raw.first_mint_date === "string" ? raw.first_mint_date : "",
+    adgm_isin: typeof raw.adgm_isin === "string" ? raw.adgm_isin : "",
+  };
+}
+
+function normalizeChain(raw: unknown): B20ChainConfig {
+  if (raw && typeof raw === "object") {
+    const chains = (raw as { chains?: unknown }).chains;
+    if (Array.isArray(chains)) {
+      const base = chains.find(
+        (c): c is Record<string, unknown> =>
+          !!c && typeof c === "object" && (String((c as Record<string, unknown>).chain_id) === "8453" || String((c as Record<string, unknown>).chain).toLowerCase() === "base"),
+      );
+      if (base) {
+        return {
+          chain_id: String(base.chain_id ?? "8453"),
+          chain: String(base.chain ?? "base"),
+          policy_registry_address: typeof base.policy_registry_address === "string" ? base.policy_registry_address : BASE_CHAIN_FIXTURE.policy_registry_address,
+          token_supply_manager_address: typeof base.token_supply_manager_address === "string" ? base.token_supply_manager_address : BASE_CHAIN_FIXTURE.token_supply_manager_address,
+          token_factory_address: typeof base.token_factory_address === "string" ? base.token_factory_address : BASE_CHAIN_FIXTURE.token_factory_address,
+        };
+      }
+    }
+  }
+  return { ...BASE_CHAIN_FIXTURE };
+}
+
+async function fetchJsonWithTimeout(url: string, fetcher: typeof fetch): Promise<unknown> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetcher(url, {
+      method: "GET",
+      headers: { accept: "application/json", "user-agent": USER_AGENT },
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface CatalogResult {
+  tokens: B20Token[];
+  chain: B20ChainConfig;
+  dataSource: DataSourceMode;
+}
+
+export async function fetchB20Catalog(
+  options: { demo?: boolean; bypassCache?: boolean } = {},
+  fetcher: typeof fetch = fetch,
+): Promise<CatalogResult> {
+  if (options.demo) {
+    return {
+      tokens: FIXTURE_TOKENS.map((t) => ({ ...t })),
+      chain: { ...BASE_CHAIN_FIXTURE },
+      dataSource: "fixture_demo",
+    };
+  }
+
+  const now = Date.now();
+  if (!options.bypassCache && catalogCache && now - catalogCache.fetchedAt < CACHE_TTL_MS) {
+    return {
+      tokens: catalogCache.tokens.map((t) => ({ ...t })),
+      chain: { ...catalogCache.chain },
+      dataSource: "live",
+    };
+  }
+
+  try {
+    const [tokensRaw, chainsRaw] = await Promise.all([
+      fetchJsonWithTimeout(COINBASE_B20_TOKENS_URL, fetcher),
+      fetchJsonWithTimeout(COINBASE_B20_CHAINS_URL, fetcher).catch(() => null),
+    ]);
+
+    const rawList =
+      tokensRaw && typeof tokensRaw === "object" && Array.isArray((tokensRaw as { tokens?: unknown }).tokens)
+        ? ((tokensRaw as { tokens: unknown[] }).tokens as Record<string, unknown>[])
+        : [];
+
+    const tokens = rawList
+      .map((item) => (item && typeof item === "object" ? normalizeToken(item) : null))
+      .filter((t): t is B20Token => t !== null);
+
+    if (tokens.length === 0) {
+      throw new Error("empty tokenized-stocks payload");
+    }
+
+    const chain = normalizeChain(chainsRaw);
+    catalogCache = { fetchedAt: now, tokens, chain };
+    return {
+      tokens: tokens.map((t) => ({ ...t })),
+      chain: { ...chain },
+      dataSource: "live",
+    };
+  } catch {
+    return {
+      tokens: FIXTURE_TOKENS.map((t) => ({ ...t })),
+      chain: { ...BASE_CHAIN_FIXTURE },
+      dataSource: "fixture_fallback",
+    };
+  }
+}
+
+/**
+ * Strict input validation for B20 ticker symbols or EVM contract addresses.
+ * Rejects URLs, path traversal, control chars, or SSRF payloads.
+ */
+export function validateStockQuery(raw: unknown): string {
+  if (typeof raw !== "string") {
+    throw new Error("query must be a non-empty B20 ticker (e.g. NVDAc, GOOGLc) or Base 0x contract address");
+  }
+  const q = raw.trim();
+  if (!q || q.length > 64) {
+    throw new Error("query must be between 1 and 64 characters");
+  }
+  if (/[:/?#\\@\s]|\.\./.test(q)) {
+    throw new Error("invalid query: URLs, path segments, and control characters are not allowed");
+  }
+  if (/^0x[0-9a-fA-F]{40}$/.test(q)) {
+    return q;
+  }
+  if (/^[A-Za-z][A-Za-z0-9._-]{0,15}$/.test(q)) {
+    return q;
+  }
+  throw new Error("query must be a valid B20 ticker (e.g. NVDAc) or 42-char 0x Base contract address");
+}
+
+export function resolveToken(query: string, tokens: B20Token[]): B20Token | null {
+  const clean = validateStockQuery(query);
+  const lower = clean.toLowerCase();
+
+  if (lower.startsWith("0x")) {
+    const byAddr = tokens.find((t) => t.contract_address.toLowerCase() === lower);
+    if (byAddr) return byAddr;
+    // Also check built-in fixtures in case a valid B20 contract is outside Coinbase's first page
+    const fromFixture = FIXTURE_TOKENS.find((t) => t.contract_address.toLowerCase() === lower);
+    return fromFixture ? { ...fromFixture } : null;
+  }
+
+  const byExact = tokens.find((t) => t.symbol.toLowerCase() === lower);
+  if (byExact) return byExact;
+
+  // Allow querying base ticker without trailing "c" (e.g. "NVDA" -> "NVDAc", "GOOGL" -> "GOOGLc")
+  const withC = lower.endsWith("c") ? lower : `${lower}c`;
+  const byWithC = tokens.find((t) => t.symbol.toLowerCase() === withC);
+  if (byWithC) return byWithC;
+
+  const fromFixture = FIXTURE_TOKENS.find(
+    (t) => t.symbol.toLowerCase() === lower || t.symbol.toLowerCase() === withC,
+  );
+  return fromFixture ? { ...fromFixture } : null;
+}

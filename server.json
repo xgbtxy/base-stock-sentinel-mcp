@@ -1,0 +1,16 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.xgbtxy/base-stock-sentinel-mcp",
+  "description": "Base B20 tokenized-stock due diligence, multiplier drift & DEX liquidity routing MCP (x402 USDC).",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/xgbtxy/base-stock-sentinel-mcp",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://base-stock-sentinel-mcp.yan8925298.workers.dev/mcp"
+    }
+  ]
+}

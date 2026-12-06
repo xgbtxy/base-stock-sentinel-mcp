@@ -1,0 +1,12 @@
+{
+  "name": "base-stock-sentinel-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-06-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "vars": {
+    "PAY_TO": "0xdd816c84e34e1a4d28480ddd751224abc19be6c9",
+    "NETWORK": "eip155:8453",
+    "FACILITATOR_URL": "https://x402.org/facilitator",
+    "FREE_DRY_RUN": "false"
+  }
+}
