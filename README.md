@@ -1,17 +1,17 @@
-# Base Stock Sentinel MCP (`base-stock-sentinel-mcp`)
+# Base Stock Sentinel MCP (`base-stock-sentinel-mcp` · `v0.2.0`)
 
-Autonomous **Base B20 tokenized-stock due diligence**, **corporate-action multiplier drift radar**, and **Base DEX liquidity/slippage routing** server — built for AI agents over **Streamable HTTP MCP** and **x402 v2 Base-USDC** micropayments on Cloudflare Workers.
+Autonomous **Base B20 tokenized-stock due diligence**, **corporate-action multiplier drift radar**, and **KKT optimal multi-pool DEX execution split & TWAP planner** — built for AI agents over **Streamable HTTP MCP** and **x402 v2 Base-USDC** micropayments on Cloudflare Workers.
 
 > **Compliance & Scope Notice**: 100% read-only onchain analytics and liquidity routing signals. Holds **zero private keys**, executes **zero trades**, does not custody funds or offer US securities brokerage/solicitation. **Not investment advice.**
 
 ## Why Base Stock Sentinel?
 
-Onchain tokenized equities on Base (**Coinbase B20 Tokenized Stocks**) introduce two pitfalls that break naive crypto trading & research agents:
+Onchain tokenized equities on Base (**Coinbase B20 Tokenized Stocks**) introduce two structural pitfalls that break naive crypto research & routing agents:
 
-1. **Corporate-Action Multiplier Drift (`multiplier != 1`)**: B20 tokens adjust their share-to-token ratio (`multiplier`) for reinvested dividends, stock splits, and corporate actions (e.g., `GOOGLc` at `1.000377...`, `SANc` at `1.01057...`, `SNDKc` at `8.0`). Comparing raw DEX token price directly against an underlying stock quote misprices the asset unless adjusted by `dexPrice / multiplier`.
-2. **Fragmented Base DEX Liquidity & Paper-Depth Traps**: Liquidity splits across Aerodrome Slipstream and Uniswap V3 pools on Base with varying fee tiers, spreads, and one-sided depth. A naive order can suffer severe slippage or cross-pool mispricing.
+1. **Corporate-Action Multiplier Drift (`multiplier != 1`)**: B20 tokens adjust their share-to-token ratio (`multiplier`) for reinvested dividends, stock splits, and corporate actions (e.g., `GOOGLc` at `1.000377...`, `SANc` at `1.01057...`, `SNDKc` at `8.0`). Comparing raw DEX token price directly against an underlying stock quote misprices the asset unless normalized by `dexPrice / multiplier`.
+2. **Fragmented Base DEX Liquidity & Single-Pool Slippage**: Liquidity splits across **Aerodrome Slipstream** and **Uniswap V3** pools on Base with varying fee tiers, spreads, and one-sided depth $R_i = \text{reserveUsd}_i / 2$. Under constant-product impact $\text{impact}_i(dx_i) = dx_i / (R_i + dx_i)$, KKT concavity optimization proves that allocating $dx_i \propto R_i$ ($w_i = R_i / \sum_j R_j$) equalizes marginal output $(R_{\text{total}} / (R_{\text{total}} + D))^2$ and average slippage $D / (R_{\text{total}} + D)$ across all routable pools ($\ge \$500$ TVL), strictly beating naive single-pool routing whenever $K \ge 2$ pools exist — and slicing oversized clips into **TWAP tranches** whenever single-shot impact exceeds `max_slippage_bps`.
 
-**Base Stock Sentinel** combines live public Coinbase B20 metadata with live GeckoTerminal Base DEX pool telemetry to deliver deterministic, SHA-256 attested due-diligence reports in one MCP or REST call.
+**Base Stock Sentinel** combines live public Coinbase B20 metadata with live GeckoTerminal Base DEX pool telemetry to deliver deterministic, SHA-256 attested due-diligence and execution-planning reports in one MCP or REST call.
 
 ## Public Zero-Key Data Sources
 
@@ -23,13 +23,14 @@ Onchain tokenized equities on Base (**Coinbase B20 Tokenized Stocks**) introduce
 
 | Route / MCP Tool | Price (USDC) | Description |
 | --- | --- | --- |
-| `GET /` | Free (`$0`) | Browser `Accept: text/html` serves the zero-CDN **Interactive Base B20 Stock Sentinel Terminal**; JSON clients receive compact status |
+| `GET /` | Free (`$0`) | Browser `Accept: text/html` serves the zero-CDN **Interactive Base B20 Stock Sentinel Terminal** (including the **Execution Split & TWAP Simulator**); JSON clients receive compact status |
 | `GET /api/catalog` | Free (`$0`) | Full Base B20 catalog + `multiplier != 1` highlights + Base 8453 protocol contracts (`?demo=1`, `?only_adjusted=true`, `?search=...`) |
-| `POST /api/stock-inspect` / `stock_inspect` | `$0.01` | Deep single-stock due diligence: multiplier-adjusted equivalent price, cross-pool spread, 3-tier (`$1k / $10k / $50k`) exit slippage curve, `maxSafeTradeUsd` (`<= 1.5%`), 0–100 risk score + tags + SHA-256 digest |
-| `POST /api/stock-compare` / `stock_compare` | `$0.02` | Side-by-side comparison of 2–5 Base B20 stocks ranked by composite safety & executable depth, with `NO SAFE PICK` guard |
+| `POST /api/stock-inspect` / `stock_inspect` | `$0.01` | Deep single-stock due diligence: multiplier-adjusted equivalent price, cross-pool spread, 3-tier (`$1k / $10k / $50k`) exit slippage curve, `maxSafeTradeUsd` (`<= 1.5%`), 0–100 risk score + tags + SHA-256 `decisionDigest` |
+| `POST /api/stock-compare` / `stock_compare` | `$0.02` | Side-by-side comparison of 2–5 Base B20 stocks ranked by composite safety & executable depth, with `NO SAFE PICK` guard + SHA-256 `comparisonDigest` |
 | `POST /api/multiplier-radar` / `multiplier_radar` | `$0.01` | Full-catalog scan for corporate-action multiplier drift (`DIVIDEND_REINVEST` vs `SPLIT_OR_MAJOR_ADJUSTMENT`) and supply leaders |
-| `POST /mcp` | Streamable HTTP | MCP tools: `stock_inspect`, `stock_compare`, `multiplier_radar`, plus free `sample_tools` |
-| `GET /.well-known/x402`, `/openapi.json`, `/llms.txt`, `/health` | Free (`$0`) | x402 v2 discovery manifest, strict OpenAPI 3.1 + `x-payment-info` (`x402scan` compliant), AI agent discovery |
+| `POST /api/stock-execution-plan` / `stock_execution_plan` | `$0.01` | Read-only KKT optimal multi-pool split (`dx_i ∝ R_i`) + TWAP tranching planner (`clip_usd` `100..500000`, `max_slippage_bps` `10..1000`): Naive Single-Pool vs Optimal Split vs TWAP bps/USD savings, B20 multiplier advisory & SHA-256 `planDigest` |
+| `POST /mcp` | Streamable HTTP | MCP tools with full `readOnlyHint`/`idempotentHint` annotations: `stock_inspect`, `stock_compare`, `multiplier_radar`, `stock_execution_plan`, plus free `sample_tools` |
+| `GET /.well-known/x402`, `/openapi.json`, `/llms.txt`, `/health` | Free (`$0`) | x402 v2 discovery manifest (`resources` + `endpoints` + `tools`), strict OpenAPI 3.1 + `x-payment-info` (`x402scan` / `gold-402` / `x402.new` compliant), AI agent discovery |
 
 Append `?sample=true` to any `POST /api/*` route or pass `{"sample": true}` in MCP `tools/call` for a free deterministic offline sample response.
 
@@ -53,10 +54,15 @@ curl -sS -X POST "http://localhost:8787/api/stock-inspect?sample=true" \
   -H "Content-Type: application/json" \
   -d '{"query":"GOOGLc"}'
 
-# 3. Inspect live x402 v2 HTTP 402 Base-USDC payment challenge
-curl -i -sS -X POST "http://localhost:8787/api/stock-inspect" \
+# 3. Free offline sample KKT multi-pool execution split + TWAP plan ($25k clip, 150 bps budget)
+curl -sS -X POST "http://localhost:8787/api/stock-execution-plan?sample=true" \
   -H "Content-Type: application/json" \
-  -d '{"query":"NVDAc"}'
+  -d '{"query":"GOOGLc","clip_usd":25000,"max_slippage_bps":150}'
+
+# 4. Inspect live x402 v2 HTTP 402 Base-USDC payment challenge
+curl -i -sS -X POST "http://localhost:8787/api/stock-execution-plan" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"NVDAc","clip_usd":25000}'
 ```
 
 ### Connect Claude Desktop / Cursor (Streamable HTTP MCP)
@@ -71,6 +77,9 @@ curl -i -sS -X POST "http://localhost:8787/api/stock-inspect" \
   }
 }
 ```
+
+- **Glama MCP Connector**: [io.github.xgbtxy/base-stock-sentinel-mcp](https://glama.ai/mcp/connectors/io.github.xgbtxy/base-stock-sentinel-mcp)
+- **Demo Walkthrough & Build-in-Public Script**: see [DEMO_SCRIPT.md](./DEMO_SCRIPT.md)
 
 ## License
 

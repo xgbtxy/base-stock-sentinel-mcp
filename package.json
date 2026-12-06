@@ -1,9 +1,9 @@
 {
   "name": "base-stock-sentinel-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Autonomous Base B20 tokenized-stock due diligence, corporate-action multiplier drift & DEX liquidity routing MCP + x402 Base-USDC server",
+  "description": "Autonomous Base B20 tokenized-stock due diligence, corporate-action multiplier drift, KKT multi-pool DEX execution split & TWAP planner MCP + x402 Base-USDC server",
   "scripts": {
     "test": "vitest run",
     "typecheck": "tsc --noEmit",

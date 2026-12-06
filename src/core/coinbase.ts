@@ -6,7 +6,7 @@ export const COINBASE_B20_CHAINS_URL = "https://api.coinbase.com/v1/tokenized-st
 
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 8_000;
-const USER_AGENT = "base-stock-sentinel-mcp/0.1.0 (+https://github.com/xgbtxy/base-stock-sentinel-mcp)";
+const USER_AGENT = "base-stock-sentinel-mcp/0.2.0 (+https://github.com/xgbtxy/base-stock-sentinel-mcp)";
 
 interface CatalogCacheEntry {
   fetchedAt: number;

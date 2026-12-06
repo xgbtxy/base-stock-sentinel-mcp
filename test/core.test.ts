@@ -1,9 +1,12 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  ANALYTICS_SCHEMA_VERSION,
   analyzeStock,
+  buildExecutionPlan,
   buildMultiplierRadar,
   compareStocks,
   computeSlippageCurve,
+  MIN_ROUTABLE_POOL_USD,
   SAFE_SLIPPAGE_PCT,
 } from "../src/core/analytics";
 import {
@@ -21,6 +24,7 @@ import {
 } from "../src/core/fixtures";
 import { clearGeckoCache, fetchTokenPools } from "../src/core/gecko";
 import type { DexPool } from "../src/core/types";
+import { runPaidTool } from "../src/tools";
 
 beforeEach(() => {
   clearCoinbaseCache();
@@ -253,5 +257,199 @@ describe("core fetchers, caching, fallback & SSRF input validation", () => {
       const pools: DexPool[] = FIXTURE_POOLS[t.contract_address.toLowerCase()];
       expect(pools.length, t.symbol).toBeGreaterThanOrEqual(1);
     }
+  });
+});
+
+describe("stock_execution_plan: KKT optimal multi-pool split, TWAP tranching & boundary conditions", () => {
+  it("proves KKT dx_i ∝ R_i strictly minimizes constant-product multi-pool slippage and computes TWAP tranches on GOOGLc", async () => {
+    const googl = FIXTURE_TOKENS.find((t) => t.symbol === "GOOGLc")!;
+    const pools = getFixturePools(googl.contract_address);
+    const plan = await buildExecutionPlan(googl, pools, BASE_CHAIN_FIXTURE, "fixture_demo", {
+      clipUsd: 25_000,
+      maxSlippageBps: 150,
+    });
+
+    expect(plan.schemaVersion).toBe(ANALYTICS_SCHEMA_VERSION);
+    expect(plan.executable).toBe(true);
+    expect(plan.executionRegime).toBe("TWAP_REQUIRED");
+    expect(plan.liquidityFilter.eligiblePoolCount).toBe(2);
+    expect(plan.liquidityFilter.filteredDustPoolCount).toBe(0);
+    expect(plan.allocations).toHaveLength(2);
+
+    // GOOGLc pools: $940k (R_1 = $470k, 75.2%) and $310k (R_2 = $155k, 24.8%), R_total = $625k
+    expect(plan.allocations[0].weight).toBeCloseTo(0.752, 5);
+    expect(plan.allocations[1].weight).toBeCloseTo(0.248, 5);
+    expect(plan.allocations[0].allocationUsd).toBe(18_800);
+    expect(plan.allocations[1].allocationUsd).toBe(6_200);
+
+    // Equalized marginal depth ratio dx_i / R_i and equalized per-pool slippage bps
+    const r0 = plan.allocations[0].allocationUsd / plan.allocations[0].oneSidedDepthUsd;
+    const r1 = plan.allocations[1].allocationUsd / plan.allocations[1].oneSidedDepthUsd;
+    expect(r0).toBeCloseTo(r1, 8);
+    expect(plan.allocations[0].poolSlippageBps).toBe(plan.allocations[1].poolSlippageBps);
+
+    // Numerical optimality check: perturbing optimal weights w* = (0.752, 0.248) strictly increases total slippage loss
+    const R1 = 470_000;
+    const R2 = 155_000;
+    const D = 25_000;
+    const lossAtWeight = (w: number) => {
+      const d1 = D * w;
+      const d2 = D * (1 - w);
+      return d1 * (d1 / (R1 + d1)) + d2 * (d2 / (R2 + d2));
+    };
+    const optimalLoss = lossAtWeight(R1 / (R1 + R2));
+    for (const altW of [0, 0.25, 0.5, 0.65, 0.72, 0.78, 0.85, 1.0]) {
+      expect(lossAtWeight(altW), `weight=${altW}`).toBeGreaterThan(optimalLoss);
+    }
+
+    // Naive ($25k in Pool 1 -> 505.05 bps) vs Optimal Split (384.62 bps) vs 3-Tranche TWAP (131.58 bps <= 150 bps)
+    expect(plan.strategies.naiveSinglePool.slippageBps).toBeCloseTo(505.05, 2);
+    expect(plan.strategies.optimalMultiPoolSplit.slippageBps).toBeCloseTo(384.62, 2);
+    expect(plan.strategies.savings.splitVsNaiveBps).toBeCloseTo(120.44, 1);
+    expect(plan.strategies.savings.splitVsNaiveUsd).toBeCloseTo(301.09, 1);
+
+    expect(plan.strategies.twapPlan.recommended).toBe(true);
+    expect(plan.strategies.twapPlan.trancheCount).toBe(3);
+    expect(plan.strategies.twapPlan.trancheClipUsd).toBeCloseTo(8333.33, 2);
+    expect(plan.strategies.twapPlan.perTrancheSlippageBps).toBeLessThanOrEqual(150);
+    expect(plan.strategies.twapPlan.withinBudget).toBe(true);
+    // Exact math proof wording & exact GOOGLc TWAP savings ($933.68 -> ~$934)
+    expect(plan.mathProofSummary.optimalityCondition).toContain(
+      "equalizes marginal output (R_total / (R_total + D))^2 and average slippage D / (R_total + D)",
+    );
+    expect(plan.strategies.savings.twapVsNaiveUsd).toBeCloseTo(933.68, 2);
+    expect(plan.strategies.savings.twapVsSplitUsd).toBeGreaterThan(630);
+
+    // Corporate-action multiplier advisory & order-independent SHA-256 planDigest
+    expect(plan.multiplierAdvisory.isAdjusted).toBe(true);
+    expect(plan.multiplierAdvisory.multiplierDriftBps).toBe(4);
+    expect(plan.multiplierAdvisory.advisory).toContain("dexPrice / multiplier");
+    expect(plan.planDigest).toMatch(/^[0-9a-f]{64}$/);
+
+    const reversedPlan = await buildExecutionPlan(googl, [...pools].reverse(), BASE_CHAIN_FIXTURE, "fixture_demo", {
+      clipUsd: 25_000,
+      maxSlippageBps: 150,
+    });
+    expect(reversedPlan.planDigest).toBe(plan.planDigest);
+  });
+
+  it("identifies SINGLE_CLIP_OPTIMAL without unnecessary TWAP when optimal split already satisfies max_slippage_bps", async () => {
+    const nvda = FIXTURE_TOKENS.find((t) => t.symbol === "NVDAc")!;
+    const pools = getFixturePools(nvda.contract_address);
+    const plan = await buildExecutionPlan(nvda, pools, BASE_CHAIN_FIXTURE, "fixture_demo", {
+      clipUsd: 10_000,
+      maxSlippageBps: 150,
+    });
+
+    expect(plan.executable).toBe(true);
+    expect(plan.executionRegime).toBe("SINGLE_CLIP_OPTIMAL");
+    expect(plan.strategies.optimalMultiPoolSplit.withinBudget).toBe(true);
+    expect(plan.strategies.optimalMultiPoolSplit.slippageBps).toBeLessThan(plan.strategies.naiveSinglePool.slippageBps);
+    expect(plan.strategies.twapPlan.recommended).toBe(false);
+    expect(plan.strategies.twapPlan.trancheCount).toBe(1);
+    expect(plan.strategies.savings.splitVsNaiveBps).toBeGreaterThan(40);
+    expect(plan.strategies.savings.twapVsSplitBps).toBe(0);
+  });
+
+  it("handles single-pool boundary (THINc) with zero split-vs-naive delta and exact TWAP budget compliance", async () => {
+    const thin = FIXTURE_TOKENS.find((t) => t.symbol === "THINc")!;
+    const pools = getFixturePools(thin.contract_address);
+    const plan = await buildExecutionPlan(thin, pools, BASE_CHAIN_FIXTURE, "fixture_demo", {
+      clipUsd: 5_000,
+      maxSlippageBps: 150,
+    });
+
+    expect(plan.liquidityFilter.eligiblePoolCount).toBe(1);
+    expect(plan.allocations).toHaveLength(1);
+    expect(plan.allocations[0].weight).toBe(1);
+    expect(plan.strategies.savings.splitVsNaiveBps).toBe(0);
+    expect(plan.strategies.savings.splitVsNaiveUsd).toBe(0);
+    expect(plan.executionRegime).toBe("TWAP_REQUIRED");
+    expect(plan.strategies.twapPlan.recommended).toBe(true);
+    expect(plan.strategies.twapPlan.perTrancheSlippageBps).toBeLessThanOrEqual(150);
+  });
+
+  it("filters sub-$500 dust pools and handles zero-liquidity boundary cleanly", async () => {
+    const nvda = FIXTURE_TOKENS.find((t) => t.symbol === "NVDAc")!;
+    const basePools = getFixturePools(nvda.contract_address);
+    const dustPools: DexPool[] = [
+      {
+        ...basePools[0],
+        address: "0x00000000000000000000000000000000000000aa",
+        name: "NVDAc / DUST 1%",
+        reserveUsd: MIN_ROUTABLE_POOL_USD - 0.01,
+      },
+      {
+        ...basePools[0],
+        address: "0x00000000000000000000000000000000000000bb",
+        name: "NVDAc / EMPTY",
+        reserveUsd: 0,
+      },
+    ];
+
+    const withDust = await buildExecutionPlan(nvda, [...basePools, ...dustPools], BASE_CHAIN_FIXTURE, "fixture_demo");
+    expect(withDust.liquidityFilter.observedPoolCount).toBe(4);
+    expect(withDust.liquidityFilter.eligiblePoolCount).toBe(2);
+    expect(withDust.liquidityFilter.filteredDustPoolCount).toBe(2);
+    expect(withDust.allocations).toHaveLength(2);
+
+    const onlyDust = await buildExecutionPlan(nvda, dustPools, BASE_CHAIN_FIXTURE, "fixture_demo", { clipUsd: 10_000 });
+    expect(onlyDust.executable).toBe(false);
+    expect(onlyDust.executionRegime).toBe("NO_LIQUIDITY");
+    expect(onlyDust.allocations).toHaveLength(0);
+    expect(onlyDust.strategies.twapPlan.recommended).toBe(false);
+    expect(onlyDust.strategies.twapPlan.trancheCount).toBe(0);
+    expect(onlyDust.strategies.savings.splitVsNaiveUsd).toBe(0);
+
+    const emptyPools = await buildExecutionPlan(nvda, [], BASE_CHAIN_FIXTURE, "fixture_demo");
+    expect(emptyPools.executable).toBe(false);
+    expect(emptyPools.executionRegime).toBe("NO_LIQUIDITY");
+    expect(emptyPools.liquidityFilter.observedPoolCount).toBe(0);
+  });
+
+  it("enforces strict parameter bounds on clip_usd (100..500000) and max_slippage_bps (10..1000)", async () => {
+    const nvda = FIXTURE_TOKENS.find((t) => t.symbol === "NVDAc")!;
+    const pools = getFixturePools(nvda.contract_address);
+
+    for (const badClip of [0, 99.99, 500_000.01, -1000, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(
+        buildExecutionPlan(nvda, pools, BASE_CHAIN_FIXTURE, "fixture_demo", { clipUsd: badClip }),
+        `clip=${badClip}`,
+      ).rejects.toThrow(/clip_usd/);
+    }
+
+    for (const badBps of [0, 9.9, 1000.1, -50, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(
+        buildExecutionPlan(nvda, pools, BASE_CHAIN_FIXTURE, "fixture_demo", { maxSlippageBps: badBps }),
+        `bps=${badBps}`,
+      ).rejects.toThrow(/max_slippage_bps/);
+    }
+
+    // runPaidTool("stock_execution_plan") rejects out-of-range clip_usd / max_slippage_bps with ZERO upstream fetches
+    const mustNotFetch = (async () => {
+      throw new Error("out-of-range stock_execution_plan must never call upstream fetch");
+    }) as unknown as typeof fetch;
+
+    for (const badArgs of [
+      { query: "GOOGLc", clip_usd: 99.99 },
+      { query: "GOOGLc", clip_usd: 500_000.01 },
+      { query: "GOOGLc", max_slippage_bps: 9.9 },
+      { query: "GOOGLc", max_slippage_bps: 1000.1 },
+    ]) {
+      await expect(
+        runPaidTool("stock_execution_plan", badArgs, mustNotFetch),
+        JSON.stringify(badArgs),
+      ).rejects.toThrow(/clip_usd|max_slippage_bps/);
+    }
+
+    // Dirty NaN reserveUsd in fallback dust pools never poisons dexPriceUsd with NaN
+    const dirtyPools: DexPool[] = [
+      { ...pools[0], reserveUsd: Number.NaN, tokenPriceUsd: 140 },
+      { ...pools[1], reserveUsd: 100, tokenPriceUsd: 138 },
+    ];
+    const dirtyPlan = await buildExecutionPlan(nvda, dirtyPools, BASE_CHAIN_FIXTURE, "fixture_demo");
+    expect(dirtyPlan.executionRegime).toBe("NO_LIQUIDITY");
+    expect(Number.isFinite(dirtyPlan.multiplierAdvisory.dexPriceUsd)).toBe(true);
+    expect(dirtyPlan.multiplierAdvisory.dexPriceUsd).toBeGreaterThan(0);
   });
 });

@@ -4,19 +4,29 @@ import {
   type B20Token,
   type DataSourceMode,
   type DexPool,
+  type ExecutionRegime,
   type MultiplierRadarItem,
   type MultiplierRadarReport,
+  type PoolSplitAllocation,
   type RiskLevel,
   type RiskTag,
   type SlippageTier,
   type StockCompareEntry,
   type StockCompareReport,
+  type StockExecutionPlanReport,
   type StockInspectReport,
 } from "./types.js";
 
-export const ANALYTICS_SCHEMA_VERSION = "0.1.0";
+export const ANALYTICS_SCHEMA_VERSION = "0.2.0";
 export const SLIPPAGE_TIERS_USD = [1_000, 10_000, 50_000] as const;
 export const SAFE_SLIPPAGE_PCT = 1.5;
+export const MIN_ROUTABLE_POOL_USD = 500;
+export const DEFAULT_EXECUTION_CLIP_USD = 25_000;
+export const MIN_EXECUTION_CLIP_USD = 100;
+export const MAX_EXECUTION_CLIP_USD = 500_000;
+export const DEFAULT_MAX_SLIPPAGE_BPS = 150;
+export const MIN_MAX_SLIPPAGE_BPS = 10;
+export const MAX_MAX_SLIPPAGE_BPS = 1_000;
 
 function round(n: number, digits = 2): number {
   if (!Number.isFinite(n)) return 0;
@@ -83,6 +93,10 @@ function classifyRiskLevel(score: number): RiskLevel {
   return "LOW";
 }
 
+function safeReserveWeight(reserveUsd: number): number {
+  return Number.isFinite(reserveUsd) ? Math.max(reserveUsd, 1) : 1;
+}
+
 export async function analyzeStock(
   token: B20Token,
   rawPools: DexPool[],
@@ -98,9 +112,9 @@ export async function analyzeStock(
   const primaryPoolSharePct = totalLiquidityUsd > 0 ? round((primaryReserveUsd / totalLiquidityUsd) * 100, 2) : 0;
 
   // Liquidity-weighted average price across pools with valid prices
-  const pricedPools = pools.filter((p) => p.tokenPriceUsd > 0);
-  const weightedPriceSum = pricedPools.reduce((s, p) => s + p.tokenPriceUsd * Math.max(p.reserveUsd, 1), 0);
-  const weightedReserveSum = pricedPools.reduce((s, p) => s + Math.max(p.reserveUsd, 1), 0);
+  const pricedPools = pools.filter((p) => p && Number.isFinite(p.tokenPriceUsd) && p.tokenPriceUsd > 0);
+  const weightedPriceSum = pricedPools.reduce((s, p) => s + p.tokenPriceUsd * safeReserveWeight(p.reserveUsd), 0);
+  const weightedReserveSum = pricedPools.reduce((s, p) => s + safeReserveWeight(p.reserveUsd), 0);
   const dexPriceUsd = weightedReserveSum > 0 ? round(weightedPriceSum / weightedReserveSum, 4) : 0;
   const primaryPoolPriceUsd = primaryPool ? round(primaryPool.tokenPriceUsd, 4) : 0;
 
@@ -478,6 +492,417 @@ export function buildMultiplierRadar(
     },
     items: filtered.slice(0, limit),
     topSupplyLeaders,
+    disclaimer: READ_ONLY_DISCLAIMER,
+  };
+}
+
+export interface ExecutionPlanOptions {
+  clipUsd?: number;
+  maxSlippageBps?: number;
+}
+
+/**
+ * Pure read-only KKT optimal multi-pool constant-product execution split + TWAP planner.
+ *
+ * Mathematical proof of multi-pool split optimality:
+ * For pool i with one-sided depth R_i = reserveUsd_i / 2 and allocated trade size dx_i >= 0,
+ * constant-product price impact is impact_i(dx_i) = dx_i / (R_i + dx_i), and net output is
+ * out_i(dx_i) = dx_i * (1 - impact_i) = R_i * dx_i / (R_i + dx_i), which is strictly concave
+ * since d²(out_i)/d(dx_i)² = -2 * R_i² / (R_i + dx_i)³ < 0.
+ *
+ * Maximizing sum_i out_i(dx_i) subject to sum_i dx_i = D (D = clipUsd > 0) yields KKT stationarity:
+ * d(out_i)/d(dx_i) = (R_i / (R_i + dx_i))² = lambda  =>  dx_i / R_i = D / R_total  (for all i),
+ * where R_total = sum_i R_i. Thus optimal weights are w_i = R_i / R_total, equalizing every pool's
+ * impact to D / (R_total + D) < D / (R_1 + D) whenever K >= 2 eligible pools exist (R_total > R_1).
+ */
+export async function buildExecutionPlan(
+  token: B20Token,
+  rawPools: DexPool[],
+  protocol: B20ChainConfig,
+  dataSource: DataSourceMode,
+  options: ExecutionPlanOptions = {},
+): Promise<StockExecutionPlanReport> {
+  const clipUsd = options.clipUsd ?? DEFAULT_EXECUTION_CLIP_USD;
+  if (typeof clipUsd !== "number" || !Number.isFinite(clipUsd) || clipUsd < MIN_EXECUTION_CLIP_USD || clipUsd > MAX_EXECUTION_CLIP_USD) {
+    throw new Error(`clip_usd must be a finite number between ${MIN_EXECUTION_CLIP_USD} and ${MAX_EXECUTION_CLIP_USD}`);
+  }
+
+  const maxSlippageBps = options.maxSlippageBps ?? DEFAULT_MAX_SLIPPAGE_BPS;
+  if (
+    typeof maxSlippageBps !== "number" ||
+    !Number.isFinite(maxSlippageBps) ||
+    maxSlippageBps < MIN_MAX_SLIPPAGE_BPS ||
+    maxSlippageBps > MAX_MAX_SLIPPAGE_BPS
+  ) {
+    throw new Error(`max_slippage_bps must be a finite number between ${MIN_MAX_SLIPPAGE_BPS} and ${MAX_MAX_SLIPPAGE_BPS}`);
+  }
+
+  const observedPoolCount = rawPools.length;
+  const eligiblePools = rawPools
+    .filter((p) => p && Number.isFinite(p.reserveUsd) && p.reserveUsd >= MIN_ROUTABLE_POOL_USD)
+    .sort((a, b) => b.reserveUsd - a.reserveUsd || a.address.toLowerCase().localeCompare(b.address.toLowerCase()));
+
+  const eligiblePoolCount = eligiblePools.length;
+  const filteredDustPoolCount = observedPoolCount - eligiblePoolCount;
+
+  // Liquidity-weighted reference price across eligible pools (fallback to rawPools if all filtered)
+  const priceSourcePools = (eligiblePools.length > 0 ? eligiblePools : rawPools).filter(
+    (p) => p && Number.isFinite(p.tokenPriceUsd) && p.tokenPriceUsd > 0,
+  );
+  const weightedPriceSum = priceSourcePools.reduce((s, p) => s + p.tokenPriceUsd * safeReserveWeight(p.reserveUsd), 0);
+  const weightedReserveSum = priceSourcePools.reduce((s, p) => s + safeReserveWeight(p.reserveUsd), 0);
+  const dexPriceUsd = weightedReserveSum > 0 ? round(weightedPriceSum / weightedReserveSum, 4) : 0;
+
+  const multiplier = token.multiplier > 0 ? token.multiplier : 1;
+  const underlyingEquivalentUsd = dexPriceUsd > 0 ? round(dexPriceUsd / multiplier, 4) : 0;
+  const multiplierDriftBps = Math.round(Math.abs(multiplier - 1) * 10_000);
+  const multiplierDriftPct = round((multiplier - 1) * 100, 4);
+  const isAdjusted = Math.abs(multiplier - 1) > 1e-6;
+  const estimatedTokensBeforeSlippage = dexPriceUsd > 0 ? round(clipUsd / dexPriceUsd, 6) : 0;
+  const impliedUnderlyingShares = underlyingEquivalentUsd > 0 ? round(clipUsd / underlyingEquivalentUsd, 6) : 0;
+
+  const advisory = isAdjusted
+    ? `Active B20 corporate-action multiplier (${multiplier.toFixed(6)}, ${multiplierDriftBps} bps drift): 1 ${token.symbol} token represents ${multiplier.toFixed(6)} underlying shares. Benchmark execution against multiplier-adjusted share equivalent ($${underlyingEquivalentUsd.toFixed(4)} = dexPrice / multiplier), never raw 1:1 offchain equity quotes.`
+    : `Multiplier is ${multiplier.toFixed(6)} (0 bps drift): 1 ${token.symbol} token currently maps 1:1 to 1 underlying share; re-verify multiplier around dividend ex-dates or stock splits.`;
+
+  const pricedEligible = eligiblePools.filter((p) => p.tokenPriceUsd > 0);
+  let crossPoolSpreadBps = 0;
+  if (pricedEligible.length >= 2) {
+    const prices = pricedEligible.map((p) => p.tokenPriceUsd);
+    const minP = Math.min(...prices);
+    const maxP = Math.max(...prices);
+    if (minP > 0) crossPoolSpreadBps = Math.round(((maxP - minP) / minP) * 10_000);
+  }
+
+  const maxSlippagePct = round(maxSlippageBps / 100, 2);
+  const maxImpact = maxSlippageBps / 10_000;
+
+  if (eligiblePoolCount === 0) {
+    const executionRegime: ExecutionRegime = "NO_LIQUIDITY";
+    const clipRounded = round(clipUsd, 2);
+    const summary = `No routable Base DEX pools (>= $${MIN_ROUTABLE_POOL_USD} TVL) found for ${token.symbol}; ${filteredDustPoolCount > 0 ? `${filteredDustPoolCount} sub-$${MIN_ROUTABLE_POOL_USD} dust pool(s) excluded. ` : ""}Do not submit market or TWAP orders.`;
+
+    const digestPayload = {
+      schemaVersion: ANALYTICS_SCHEMA_VERSION,
+      symbol: token.symbol,
+      contractAddress: token.contract_address.toLowerCase(),
+      clipUsd: clipRounded,
+      maxSlippageBps,
+      executionRegime,
+      eligiblePoolCount: 0,
+      naiveSlippageBps: 10_000,
+      splitSlippageBps: 10_000,
+      twapTrancheCount: 0,
+      twapSlippageBps: 10_000,
+      multiplier,
+      allocations: [],
+    };
+    const planDigest = await sha256Hex(digestPayload);
+
+    return {
+      schemaVersion: ANALYTICS_SCHEMA_VERSION,
+      generatedAt: new Date().toISOString(),
+      dataSource,
+      executable: false,
+      executionRegime,
+      token: {
+        symbol: token.symbol,
+        name: token.name,
+        contractAddress: token.contract_address,
+        decimals: token.decimals,
+        isin: token.isin,
+        adgmIsin: token.adgm_isin,
+      },
+      protocol,
+      orderParams: {
+        clipUsd: clipRounded,
+        maxSlippageBps,
+        maxSlippagePct,
+        minRoutablePoolUsd: MIN_ROUTABLE_POOL_USD,
+      },
+      liquidityFilter: {
+        observedPoolCount,
+        eligiblePoolCount: 0,
+        filteredDustPoolCount,
+        totalEligibleLiquidityUsd: 0,
+        totalOneSidedDepthUsd: 0,
+        crossPoolSpreadBps: 0,
+      },
+      mathProofSummary: {
+        model: "constant_product_one_sided_kkt_equal_ratio",
+        optimalityCondition: "No eligible pools (R_total = 0); KKT simplex allocation undefined.",
+        equalizedDepthRatio: 0,
+      },
+      allocations: [],
+      strategies: {
+        naiveSinglePool: {
+          poolAddress: null,
+          poolName: null,
+          dex: null,
+          oneSidedDepthUsd: 0,
+          slippageBps: 10_000,
+          slippagePct: 100,
+          estimatedSlippageUsd: clipRounded,
+          estimatedOutputUsd: 0,
+          withinBudget: false,
+        },
+        optimalMultiPoolSplit: {
+          eligiblePoolCount: 0,
+          totalOneSidedDepthUsd: 0,
+          equalizedMarginalRatio: 0,
+          slippageBps: 10_000,
+          slippagePct: 100,
+          estimatedSlippageUsd: clipRounded,
+          estimatedOutputUsd: 0,
+          withinBudget: false,
+        },
+        twapPlan: {
+          recommended: false,
+          trancheCount: 0,
+          trancheClipUsd: 0,
+          recommendedIntervalSeconds: 0,
+          estimatedDurationMinutes: 0,
+          maxSingleClipWithinBudgetUsd: 0,
+          perTrancheSlippageBps: 10_000,
+          perTrancheSlippagePct: 100,
+          estimatedTotalSlippageUsd: clipRounded,
+          estimatedTotalOutputUsd: 0,
+          withinBudget: false,
+          replenishmentAssumption:
+            "No routable Base DEX liquidity (>= $500 TVL); TWAP scheduling cannot mitigate zero resting depth.",
+        },
+        savings: {
+          splitVsNaiveBps: 0,
+          splitVsNaiveReductionPct: 0,
+          splitVsNaiveUsd: 0,
+          twapVsNaiveBps: 0,
+          twapVsNaiveReductionPct: 0,
+          twapVsNaiveUsd: 0,
+          twapVsSplitBps: 0,
+          twapVsSplitUsd: 0,
+        },
+      },
+      multiplierAdvisory: {
+        multiplier,
+        isAdjusted,
+        multiplierDriftBps,
+        multiplierDriftPct,
+        dexPriceUsd,
+        underlyingEquivalentUsd,
+        estimatedTokensBeforeSlippage,
+        impliedUnderlyingShares,
+        advisory,
+      },
+      summary,
+      planDigest,
+      disclaimer: READ_ONLY_DISCLAIMER,
+    };
+  }
+
+  const primaryPool = eligiblePools[0];
+  const primaryDepth = primaryPool.reserveUsd / 2;
+  const rawTotalLiquidity = eligiblePools.reduce((s, p) => s + p.reserveUsd, 0);
+  const totalDepth = rawTotalLiquidity / 2;
+
+  // 1. Naive single-pool impact (100% of clipUsd routed to deepest primary pool R_1)
+  const naiveImpact = clipUsd / (primaryDepth + clipUsd);
+  const naiveBps = round(naiveImpact * 10_000, 2);
+  const naivePct = round(naiveImpact * 100, 4);
+  const naiveSlippageUsd = round(clipUsd * naiveImpact, 2);
+  const naiveOutputUsd = round(clipUsd * (1 - naiveImpact), 2);
+  const naiveWithinBudget = naiveImpact <= maxImpact + 1e-12;
+
+  // 2. KKT Optimal Multi-Pool Split (dx_i = clipUsd * (R_i / R_total) => equalized impact D / (R_total + D))
+  const splitImpact = clipUsd / (totalDepth + clipUsd);
+  const splitBps = round(splitImpact * 10_000, 2);
+  const splitPct = round(splitImpact * 100, 4);
+  const splitSlippageUsd = round(clipUsd * splitImpact, 2);
+  const splitOutputUsd = round(clipUsd * (1 - splitImpact), 2);
+  const splitWithinBudget = splitImpact <= maxImpact + 1e-12;
+  const equalizedDepthRatio = round(clipUsd / totalDepth, 6);
+
+  // 3. TWAP Sizing against aggregate optimal split depth R_total
+  const rawMaxSingleClip = totalDepth * (maxImpact / (1 - maxImpact));
+  const maxSingleClipWithinBudgetUsd = round(rawMaxSingleClip, 2);
+
+  let executionRegime: ExecutionRegime;
+  let twapRecommended: boolean;
+  let trancheCount: number;
+  let rawTrancheClip: number;
+
+  if (splitWithinBudget) {
+    executionRegime = "SINGLE_CLIP_OPTIMAL";
+    twapRecommended = false;
+    trancheCount = 1;
+    rawTrancheClip = clipUsd;
+  } else {
+    executionRegime = "TWAP_REQUIRED";
+    twapRecommended = true;
+    trancheCount = Math.max(2, Math.ceil(clipUsd / rawMaxSingleClip));
+    while ((clipUsd / trancheCount) / (totalDepth + clipUsd / trancheCount) > maxImpact + 1e-12) {
+      trancheCount++;
+    }
+    rawTrancheClip = clipUsd / trancheCount;
+  }
+
+  const trancheImpact = rawTrancheClip / (totalDepth + rawTrancheClip);
+  const twapBps = round(trancheImpact * 10_000, 2);
+  const twapPct = round(trancheImpact * 100, 4);
+  const twapTotalSlippageUsd = round(clipUsd * trancheImpact, 2);
+  const twapTotalOutputUsd = round(clipUsd * (1 - trancheImpact), 2);
+  const recommendedIntervalSeconds = twapRecommended ? 300 : 0;
+  const estimatedDurationMinutes = twapRecommended ? round(((trancheCount - 1) * recommendedIntervalSeconds) / 60, 1) : 0;
+
+  const allocations: PoolSplitAllocation[] = eligiblePools.map((p) => {
+    const r_i = p.reserveUsd / 2;
+    const w_i = r_i / totalDepth;
+    const allocUsd = clipUsd * w_i;
+    const trancheAllocUsd = rawTrancheClip * w_i;
+    return {
+      poolAddress: p.address,
+      poolName: p.name,
+      dex: p.dex,
+      reserveUsd: round(p.reserveUsd, 2),
+      oneSidedDepthUsd: round(r_i, 2),
+      tokenPriceUsd: round(p.tokenPriceUsd, 4),
+      weight: round(w_i, 6),
+      weightPct: round(w_i * 100, 2),
+      allocationUsd: round(allocUsd, 2),
+      trancheAllocationUsd: round(trancheAllocUsd, 2),
+      poolSlippageBps: splitBps,
+      tranchePoolSlippageBps: twapBps,
+    };
+  });
+
+  const splitVsNaiveImpact = Math.max(0, naiveImpact - splitImpact);
+  const twapVsNaiveImpact = Math.max(0, naiveImpact - trancheImpact);
+  const twapVsSplitImpact = Math.max(0, splitImpact - trancheImpact);
+
+  const savings = {
+    splitVsNaiveBps: round(splitVsNaiveImpact * 10_000, 2),
+    splitVsNaiveReductionPct: naiveImpact > 0 ? round((splitVsNaiveImpact / naiveImpact) * 100, 2) : 0,
+    splitVsNaiveUsd: round(clipUsd * splitVsNaiveImpact, 2),
+    twapVsNaiveBps: round(twapVsNaiveImpact * 10_000, 2),
+    twapVsNaiveReductionPct: naiveImpact > 0 ? round((twapVsNaiveImpact / naiveImpact) * 100, 2) : 0,
+    twapVsNaiveUsd: round(clipUsd * twapVsNaiveImpact, 2),
+    twapVsSplitBps: round(twapVsSplitImpact * 10_000, 2),
+    twapVsSplitUsd: round(clipUsd * twapVsSplitImpact, 2),
+  };
+
+  const clipRounded = round(clipUsd, 2);
+  const summary = twapRecommended
+    ? `Split $${clipRounded.toLocaleString()} across ${eligiblePoolCount} Base DEX pool(s) in ${trancheCount} TWAP tranches ($${round(rawTrancheClip, 2).toLocaleString()}/tranche every 5m) to cap slippage at ${twapBps} bps <= ${maxSlippageBps} bps budget (saving ${savings.twapVsNaiveBps} bps / $${savings.twapVsNaiveUsd.toLocaleString()} vs naive single-pool).`
+    : `Single-clip optimal split of $${clipRounded.toLocaleString()} across ${eligiblePoolCount} Base DEX pool(s) achieves ${splitBps} bps <= ${maxSlippageBps} bps budget without TWAP${eligiblePoolCount > 1 ? ` (saving ${savings.splitVsNaiveBps} bps / $${savings.splitVsNaiveUsd.toLocaleString()} vs naive single-pool)` : ""}.`;
+
+  const digestPayload = {
+    schemaVersion: ANALYTICS_SCHEMA_VERSION,
+    symbol: token.symbol,
+    contractAddress: token.contract_address.toLowerCase(),
+    clipUsd: clipRounded,
+    maxSlippageBps,
+    executionRegime,
+    eligiblePoolCount,
+    naiveSlippageBps: naiveBps,
+    splitSlippageBps: splitBps,
+    twapTrancheCount: trancheCount,
+    twapSlippageBps: twapBps,
+    multiplier,
+    allocations: allocations.map((a) => ({
+      poolAddress: a.poolAddress.toLowerCase(),
+      weight: a.weight,
+    })),
+  };
+  const planDigest = await sha256Hex(digestPayload);
+
+  return {
+    schemaVersion: ANALYTICS_SCHEMA_VERSION,
+    generatedAt: new Date().toISOString(),
+    dataSource,
+    executable: true,
+    executionRegime,
+    token: {
+      symbol: token.symbol,
+      name: token.name,
+      contractAddress: token.contract_address,
+      decimals: token.decimals,
+      isin: token.isin,
+      adgmIsin: token.adgm_isin,
+    },
+    protocol,
+    orderParams: {
+      clipUsd: clipRounded,
+      maxSlippageBps,
+      maxSlippagePct,
+      minRoutablePoolUsd: MIN_ROUTABLE_POOL_USD,
+    },
+    liquidityFilter: {
+      observedPoolCount,
+      eligiblePoolCount,
+      filteredDustPoolCount,
+      totalEligibleLiquidityUsd: round(rawTotalLiquidity, 2),
+      totalOneSidedDepthUsd: round(totalDepth, 2),
+      crossPoolSpreadBps,
+    },
+    mathProofSummary: {
+      model: "constant_product_one_sided_kkt_equal_ratio",
+      optimalityCondition:
+        "KKT concavity optimum: dx_i / R_i = D / R_total across all eligible pools equalizes marginal output (R_total / (R_total + D))^2 and average slippage D / (R_total + D).",
+      equalizedDepthRatio,
+    },
+    allocations,
+    strategies: {
+      naiveSinglePool: {
+        poolAddress: primaryPool.address,
+        poolName: primaryPool.name,
+        dex: primaryPool.dex,
+        oneSidedDepthUsd: round(primaryDepth, 2),
+        slippageBps: naiveBps,
+        slippagePct: naivePct,
+        estimatedSlippageUsd: naiveSlippageUsd,
+        estimatedOutputUsd: naiveOutputUsd,
+        withinBudget: naiveWithinBudget,
+      },
+      optimalMultiPoolSplit: {
+        eligiblePoolCount,
+        totalOneSidedDepthUsd: round(totalDepth, 2),
+        equalizedMarginalRatio: equalizedDepthRatio,
+        slippageBps: splitBps,
+        slippagePct: splitPct,
+        estimatedSlippageUsd: splitSlippageUsd,
+        estimatedOutputUsd: splitOutputUsd,
+        withinBudget: splitWithinBudget,
+      },
+      twapPlan: {
+        recommended: twapRecommended,
+        trancheCount,
+        trancheClipUsd: round(rawTrancheClip, 2),
+        recommendedIntervalSeconds,
+        estimatedDurationMinutes,
+        maxSingleClipWithinBudgetUsd,
+        perTrancheSlippageBps: twapBps,
+        perTrancheSlippagePct: twapPct,
+        estimatedTotalSlippageUsd: twapTotalSlippageUsd,
+        estimatedTotalOutputUsd: twapTotalOutputUsd,
+        withinBudget: true,
+        replenishmentAssumption: twapRecommended
+          ? "Assumes arbitrageurs replenish pool reserves toward equilibrium depth between 5-minute TWAP intervals."
+          : "Single-clip optimal split already satisfies max_slippage_bps budget; TWAP slicing unnecessary.",
+      },
+      savings,
+    },
+    multiplierAdvisory: {
+      multiplier,
+      isAdjusted,
+      multiplierDriftBps,
+      multiplierDriftPct,
+      dexPriceUsd,
+      underlyingEquivalentUsd,
+      estimatedTokensBeforeSlippage,
+      impliedUnderlyingShares,
+      advisory,
+    },
+    summary,
+    planDigest,
     disclaimer: READ_ONLY_DISCLAIMER,
   };
 }

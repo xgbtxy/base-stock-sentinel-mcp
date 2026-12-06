@@ -4,7 +4,7 @@ import type { DataSourceMode, DexPool } from "./types.js";
 const GECKO_BASE_POOLS_PREFIX = "https://api.geckoterminal.com/api/v2/networks/base/tokens/";
 const POOL_CACHE_TTL_MS = 60 * 1000;
 const FETCH_TIMEOUT_MS = 8_000;
-const USER_AGENT = "base-stock-sentinel-mcp/0.1.0 (+https://github.com/xgbtxy/base-stock-sentinel-mcp)";
+const USER_AGENT = "base-stock-sentinel-mcp/0.2.0 (+https://github.com/xgbtxy/base-stock-sentinel-mcp)";
 
 interface PoolCacheEntry {
   fetchedAt: number;

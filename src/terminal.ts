@@ -8,6 +8,7 @@ const TOOL_API_PATHS: Record<PaidTool, string> = {
   stock_inspect: "/api/stock-inspect",
   stock_compare: "/api/stock-compare",
   multiplier_radar: "/api/multiplier-radar",
+  stock_execution_plan: "/api/stock-execution-plan",
 };
 
 /**
@@ -148,12 +149,15 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
   .pill { font-family: var(--mono); font-size: 11px; padding: 4px 9px; border-radius: 999px; background: var(--panel); border: 1px solid var(--border); color: #b9d2ff; }
   .disclaimer { background: rgba(0, 82, 255, 0.09); border: 1px solid rgba(59, 130, 246, 0.35); border-radius: 10px; padding: 10px 14px; font-size: 12px; color: #c7dcff; margin-bottom: 18px; }
   .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 12px; margin-bottom: 18px; }
-  input[type="text"] { background: #09101c; border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 8px 11px; font-family: var(--mono); font-size: 13px; width: 230px; }
+  input[type="text"], input[type="number"] { background: #09101c; border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 8px 11px; font-family: var(--mono); font-size: 13px; }
+  input[type="text"] { width: 230px; }
+  input[type="number"] { width: 92px; }
   button { cursor: pointer; border-radius: 8px; border: 1px solid var(--border); background: var(--panel-2); color: var(--text); padding: 8px 12px; font-size: 12px; font-weight: 600; transition: border-color 0.15s, background 0.15s; }
   button:hover { border-color: var(--base-soft); background: #192840; }
   button.primary { background: var(--base); border-color: #2c70ff; color: #fff; }
   button.primary:hover { background: #1a64ff; }
   button.chip { font-family: var(--mono); padding: 6px 10px; font-size: 12px; }
+  button.chip.active { border-color: #3b82f6; background: rgba(0, 82, 255, 0.25); color: #fff; }
   button.chip.trap { border-color: rgba(239, 68, 68, 0.5); color: #fca5a5; }
   .grid { display: grid; grid-template-columns: 1.35fr 1fr; gap: 16px; }
   @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
@@ -175,8 +179,9 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
   th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid var(--border); font-family: var(--mono); }
   th { color: var(--muted); font-weight: 600; font-size: 11px; }
   pre { background: #070c14; border: 1px solid var(--border); border-radius: 8px; padding: 10px; overflow-x: auto; font-family: var(--mono); font-size: 11.5px; color: #c7e0ff; margin: 8px 0 0; max-height: 290px; }
-  .tools-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 16px; }
-  @media (max-width: 820px) { .tools-grid { grid-template-columns: 1fr; } }
+  .tools-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 16px; }
+  @media (max-width: 960px) { .tools-grid { grid-template-columns: repeat(2, 1fr); } }
+  @media (max-width: 560px) { .tools-grid { grid-template-columns: 1fr; } }
   .tool-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
   .tool-top { display: flex; justify-content: space-between; align-items: center; font-family: var(--mono); font-size: 13px; }
   .badge-price { background: rgba(0, 82, 255, 0.18); border: 1px solid rgba(59, 130, 246, 0.5); color: #93c5fd; padding: 2px 7px; border-radius: 999px; font-size: 11px; }
@@ -242,6 +247,26 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
 
       <div class="panel">
         <h2>
+          <span>Execution Split &amp; TWAP Simulator</span>
+          <span id="execStatus" class="status">Ready</span>
+        </h2>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:10px;">
+          <span class="status">Clip Preset:</span>
+          <button class="chip exec-preset" data-clip="10000">$10k</button>
+          <button class="chip exec-preset active" data-clip="25000">$25k</button>
+          <button class="chip exec-preset" data-clip="50000">$50k</button>
+          <span class="status" style="margin-left:4px;">Max Bps:</span>
+          <input id="execMaxBps" type="number" min="10" max="1000" step="10" value="150" aria-label="Max slippage bps" />
+          <button class="primary" id="btnExecSim">Simulate Split ($0)</button>
+        </div>
+        <div id="execKpiGrid" class="kpis"></div>
+        <div id="execCompareSvg" class="svg-box"></div>
+        <div id="execAllocWrap"></div>
+        <p id="execAdvisoryLine" class="status" style="margin-top:8px;"></p>
+      </div>
+
+      <div class="panel">
+        <h2>
           <span>Compare Matrix &amp; Routing Rank</span>
           <span id="compareStatus" class="status">Click "1-Click Compare Matrix"</span>
         </h2>
@@ -279,6 +304,7 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
     <a href="/openapi.json">/openapi.json</a>
     <a href="/llms.txt">/llms.txt</a>
     <a href="/health">/health</a>
+    <a href="https://glama.ai/mcp/connectors/io.github.xgbtxy/base-stock-sentinel-mcp" target="_blank" rel="noopener">Glama MCP Connector</a>
     <span>MCP: <code>POST ${escapeHtml(safeOrigin)}/mcp</code></span>
   </footer>
 </div>
@@ -291,7 +317,7 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
   const CURL_402 = "curl -i -sS -X POST \\"" + ORIGIN + "/api/stock-inspect\\" -H \\"Content-Type: application/json\\" -d '{\\"query\\":\\"GOOGLc\\"}'";
 
   const $ = (id) => document.getElementById(id);
-  const esc = (s) => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const esc = (s) => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   const fmtUsd = (n) => "$" + Number(n || 0).toLocaleString("en-US", { maximumFractionDigits: 2 });
 
   function renderSlippageSvg(slippage) {
@@ -347,9 +373,91 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
     $("digestLine").textContent = "Route: " + d.routing.note + " | SHA-256: " + d.decisionDigest.slice(0, 20) + "...";
   }
 
+  let currentClipUsd = 25000;
+
+  function renderExecCompareSvg(plan) {
+    if (!plan || !plan.strategies) return "<div class='status'>No execution plan available.</div>";
+    const s = plan.strategies;
+    const budgetBps = Number((plan.orderParams && plan.orderParams.maxSlippageBps) || 150);
+    const items = [
+      { label: "Naive 1-Pool", bps: Number(s.naiveSinglePool.slippageBps || 0), usd: Number(s.naiveSinglePool.estimatedSlippageUsd || 0), ok: !!s.naiveSinglePool.withinBudget },
+      { label: "KKT Split", bps: Number(s.optimalMultiPoolSplit.slippageBps || 0), usd: Number(s.optimalMultiPoolSplit.estimatedSlippageUsd || 0), ok: !!s.optimalMultiPoolSplit.withinBudget },
+      { label: "Split + TWAP", bps: Number(s.twapPlan.perTrancheSlippageBps || 0), usd: Number(s.twapPlan.estimatedTotalSlippageUsd || 0), ok: !!s.twapPlan.withinBudget }
+    ];
+    const maxBps = Math.max(budgetBps * 1.25, ...items.map((x) => x.bps), 50);
+    const barW = 285;
+    const rows = items.map((it, i) => {
+      const w = Math.max(4, Math.min(barW, Math.round((it.bps / maxBps) * barW)));
+      const y = 20 + i * 36;
+      const color = !plan.executable ? "#ef4444" : it.ok ? "#22c55e" : it.bps <= budgetBps * 2 ? "#f59e0b" : "#ef4444";
+      return (
+        "<text x='6' y='" + (y + 15) + "' fill='#cbd5e1' font-size='11.5' font-family='monospace'>" + esc(it.label) + "</text>" +
+        "<rect x='100' y='" + y + "' width='" + barW + "' height='20' rx='4' fill='#152236'/>" +
+        "<rect x='100' y='" + y + "' width='" + w + "' height='20' rx='4' fill='" + color + "'/>" +
+        "<text x='" + (108 + barW) + "' y='" + (y + 15) + "' fill='#e2e8f0' font-size='11.5' font-family='monospace'>" + it.bps.toFixed(1) + " bps (" + fmtUsd(it.usd) + ")</text>"
+      );
+    }).join("");
+    const budgetX = 100 + Math.min(barW, Math.round((budgetBps / maxBps) * barW));
+    return (
+      "<div class='status' style='margin-bottom:6px;'>Naive Single-Pool vs KKT Optimal Multi-Pool Split vs TWAP (" + fmtUsd(plan.orderParams.clipUsd) + " clip · budget &lt;= " + budgetBps + " bps)</div>" +
+      "<svg viewBox='0 0 560 132' width='100%' height='132' role='img' aria-label='Execution strategy slippage comparison bar chart'>" +
+      rows +
+      "<line x1='" + budgetX + "' y1='12' x2='" + budgetX + "' y2='124' stroke='#38bdf8' stroke-dasharray='4 3' stroke-width='1.5'/>" +
+      "<text x='" + Math.min(480, budgetX + 4) + "' y='13' fill='#38bdf8' font-size='10' font-family='monospace'>" + budgetBps + " bps</text>" +
+      "</svg>"
+    );
+  }
+
+  function renderExecPlan(plan) {
+    $("execStatus").textContent = plan.token.symbol + " · $" + Number(plan.orderParams.clipUsd).toLocaleString() + " · " + plan.executionRegime;
+    const sav = plan.strategies.savings;
+    const tw = plan.strategies.twapPlan;
+    const regimeCls = plan.executionRegime === "SINGLE_CLIP_OPTIMAL" ? "risk-LOW" : plan.executionRegime === "TWAP_REQUIRED" ? "risk-MEDIUM" : "risk-CRITICAL";
+    $("execKpiGrid").innerHTML = [
+      ["Execution Regime", "<span class='" + regimeCls + "'>" + esc(plan.executionRegime) + "</span>"],
+      ["Split vs Naive Saved", sav.splitVsNaiveBps.toFixed(1) + " bps (" + fmtUsd(sav.splitVsNaiveUsd) + ")"],
+      ["TWAP Schedule", !plan.executable ? "N/A (No Liquidity)" : tw.recommended ? tw.trancheCount + "x " + fmtUsd(tw.trancheClipUsd) + " (" + tw.perTrancheSlippageBps.toFixed(1) + " bps)" : "1-Shot (" + plan.strategies.optimalMultiPoolSplit.slippageBps.toFixed(1) + " bps)"]
+    ].map((pair) => "<div class='kpi'><div class='lbl'>" + pair[0] + "</div><div class='val'>" + pair[1] + "</div></div>").join("");
+
+    $("execCompareSvg").innerHTML = renderExecCompareSvg(plan);
+
+    const rows = (plan.allocations || []).map((a) => (
+      "<tr><td>" + esc(a.poolName) + "</td><td>" + esc(a.dex) + "</td><td>" + fmtUsd(a.oneSidedDepthUsd) + "</td><td>" + Number(a.weightPct).toFixed(1) + "%</td><td>" + fmtUsd(a.allocationUsd) + "</td><td>" + fmtUsd(a.trancheAllocationUsd) + "</td><td>" + Number(a.poolSlippageBps).toFixed(1) + " bps</td></tr>"
+    )).join("");
+    $("execAllocWrap").innerHTML = "<table><thead><tr><th>Pool</th><th>DEX</th><th>1-Side Depth</th><th>Weight</th><th>Full Clip</th><th>Tranche</th><th>Split Bps</th></tr></thead><tbody>" + (rows || "<tr><td colspan='7'>No routable pools (&gt;= $500 TVL)</td></tr>") + "</tbody></table>";
+    $("execAdvisoryLine").textContent = plan.multiplierAdvisory.advisory + " | planDigest: " + plan.planDigest.slice(0, 20) + "...";
+  }
+
+  async function runExecutionPlan(clipOverride) {
+    if (typeof clipOverride === "number" && clipOverride >= 100) {
+      currentClipUsd = clipOverride;
+      document.querySelectorAll("button.exec-preset[data-clip]").forEach((b) => {
+        b.classList.toggle("active", Number(b.getAttribute("data-clip")) === currentClipUsd);
+      });
+    }
+    const q = $("tickerInput").value.trim() || "GOOGLc";
+    const rawBps = Number($("execMaxBps").value || 150);
+    const maxBps = Math.max(10, Math.min(1000, Number.isFinite(rawBps) ? rawBps : 150));
+    $("execMaxBps").value = String(maxBps);
+    $("execStatus").textContent = "Simulating $" + currentClipUsd.toLocaleString() + " on " + q + "...";
+    try {
+      const r = await fetch("/api/stock-execution-plan?sample=true", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ query: q, clip_usd: currentClipUsd, max_slippage_bps: maxBps })
+      });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+      renderExecPlan(j);
+    } catch (e) {
+      $("execStatus").textContent = "Error: " + e.message;
+    }
+  }
+
   async function inspectTicker(q) {
     $("tickerInput").value = q;
     $("inspectStatus").textContent = "Inspecting " + q + "...";
+    runExecutionPlan();
     try {
       const r = await fetch("/api/stock-inspect?sample=true", {
         method: "POST",
@@ -449,6 +557,7 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
   }
 
   $("btnInspect").addEventListener("click", () => inspectTicker($("tickerInput").value.trim() || "GOOGLc"));
+  $("btnExecSim").addEventListener("click", () => runExecutionPlan());
   $("btnCatalogLive").addEventListener("click", () => loadCatalog(false));
   $("btnRadar").addEventListener("click", () => runRadar());
   $("btnCompare").addEventListener("click", () => runCompare());
@@ -458,6 +567,9 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
   $("btnCopyCurl").addEventListener("click", () => copyText(CURL_402));
   document.querySelectorAll("button.chip[data-ticker]").forEach((btn) => {
     btn.addEventListener("click", () => inspectTicker(btn.getAttribute("data-ticker")));
+  });
+  document.querySelectorAll("button.exec-preset[data-clip]").forEach((btn) => {
+    btn.addEventListener("click", () => runExecutionPlan(Number(btn.getAttribute("data-clip"))));
   });
 
   inspectTicker("GOOGLc");

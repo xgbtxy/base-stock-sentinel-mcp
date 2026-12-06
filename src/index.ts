@@ -24,24 +24,42 @@ import {
   type X402Env,
 } from "./x402.js";
 
-const API_ROUTES: Record<string, PaidTool> = {
+export const API_ROUTES: Record<string, PaidTool> = {
   "/api/stock-inspect": "stock_inspect",
   "/api/stock-compare": "stock_compare",
   "/api/multiplier-radar": "multiplier_radar",
+  "/api/stock-execution-plan": "stock_execution_plan",
+};
+
+export const TOOL_ROUTES: Record<PaidTool, string> = {
+  stock_inspect: "/api/stock-inspect",
+  stock_compare: "/api/stock-compare",
+  multiplier_radar: "/api/multiplier-radar",
+  stock_execution_plan: "/api/stock-execution-plan",
 };
 
 export type Env = X402Env & { CONTACT_EMAIL?: string };
 
 interface RpcCall {
+  id?: unknown;
   method?: string;
   params?: { name?: string; arguments?: { sample?: unknown } };
+}
+
+function hasRpcRequestId(id: unknown): boolean {
+  return typeof id === "string" || (typeof id === "number" && Number.isInteger(id));
 }
 
 /** Returns the paid tool name an MCP JSON-RPC request would invoke, or null if free. */
 function paidToolOf(body: unknown): PaidTool | null {
   const calls: RpcCall[] = Array.isArray(body) ? body : [body as RpcCall];
   for (const c of calls) {
-    if (c?.method === "tools/call" && isPaidTool(c.params?.name) && c.params?.arguments?.sample !== true) {
+    if (
+      c?.method === "tools/call" &&
+      hasRpcRequestId(c.id) &&
+      isPaidTool(c.params?.name) &&
+      c.params?.arguments?.sample !== true
+    ) {
       return c.params!.name as PaidTool;
     }
   }
@@ -61,18 +79,91 @@ function withCors(res: Response): Response {
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
 }
 
-export function discoveryManifest(env: Env) {
+export function discoveryManifest(
+  env: Env,
+  origin = "https://base-stock-sentinel-mcp.yan8925298.workers.dev",
+) {
+  const safeOrigin = origin.replace(/\/$/, "");
+  const network = env.NETWORK || "eip155:8453";
+  const payTo = isValidAddress(env.PAY_TO) ? env.PAY_TO : PLACEHOLDER_PAY_TO;
+  const resources = Object.keys(API_ROUTES).map((path) => `${safeOrigin}${path}`);
+
+  const endpoints: Record<string, unknown> = {
+    "/": {
+      method: "GET",
+      url: `${safeOrigin}/`,
+      priceUsd: "0",
+      paid: false,
+      description: "Interactive Base B20 Stock Sentinel HTML terminal (Accept: text/html) or JSON status",
+    },
+    "/health": {
+      method: "GET",
+      url: `${safeOrigin}/health`,
+      priceUsd: "0",
+      paid: false,
+      description: "Service health, version, read-only status, and Base USDC pricing table",
+    },
+    "/api/catalog": {
+      method: "GET",
+      url: `${safeOrigin}/api/catalog`,
+      priceUsd: "0",
+      paid: false,
+      description: "Free Coinbase Base B20 catalog (~100 tokenized stocks) + corporate-action multiplier drift highlights",
+    },
+    "/openapi.json": {
+      method: "GET",
+      url: `${safeOrigin}/openapi.json`,
+      priceUsd: "0",
+      paid: false,
+      description: "OpenAPI 3.1 specification with x402 x-payment-info metadata",
+    },
+    "/llms.txt": {
+      method: "GET",
+      url: `${safeOrigin}/llms.txt`,
+      priceUsd: "0",
+      paid: false,
+      description: "LLM and autonomous agent discovery index",
+    },
+    "/mcp": {
+      method: "POST",
+      url: `${safeOrigin}/mcp`,
+      priceUsd: "0.01-0.02",
+      paid: true,
+      description: "Streamable HTTP MCP endpoint (free initialize/tools/list/sample_tools; x402 Base USDC on paid tools)",
+    },
+  };
+
+  for (const [path, tool] of Object.entries(API_ROUTES)) {
+    endpoints[path] = {
+      method: "POST",
+      url: `${safeOrigin}${path}`,
+      tool,
+      paid: true,
+      network,
+      asset: USDC_BASE,
+      payTo,
+      priceUsd: PRICES[tool],
+      priceAtomic: usdToAtomic(PRICES[tool]),
+      description: TOOL_DESCRIPTIONS[tool],
+    };
+  }
+
   return {
     x402Version: 2,
     service: "base-stock-sentinel-mcp",
-    network: env.NETWORK || "eip155:8453",
+    version: SERVICE_VERSION,
+    network,
     asset: USDC_BASE,
-    payTo: isValidAddress(env.PAY_TO) ? env.PAY_TO : PLACEHOLDER_PAY_TO,
+    payTo,
     mcpEndpoint: "/mcp",
+    mcpUrl: `${safeOrigin}/mcp`,
     facilitator: (env.FACILITATOR_URL || "https://x402.org/facilitator").replace(/\/$/, ""),
     freeDryRun: isFreeDryRun(env),
+    resources,
+    endpoints,
     tools: (Object.keys(PRICES) as PaidTool[]).map((name) => ({
       name,
+      endpoint: `${safeOrigin}${TOOL_ROUTES[name]}`,
       description: TOOL_DESCRIPTIONS[name],
       priceUsd: PRICES[name],
       priceAtomic: usdToAtomic(PRICES[name]),
@@ -193,6 +284,69 @@ const API_SCHEMAS: Record<PaidTool, { req: unknown; res: unknown }> = {
       required: ["summary", "items", "topSupplyLeaders"],
     },
   },
+  stock_execution_plan: {
+    req: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          description: "Base B20 tokenized stock ticker (e.g. NVDAc, GOOGLc, MSTRc) or 0x contract address",
+        },
+        clip_usd: {
+          type: "number",
+          minimum: 100,
+          maximum: 500000,
+          default: 25000,
+          description: "Target USD order notional to split across Base DEX pools (100..500000, default 25000)",
+        },
+        max_slippage_bps: {
+          type: "number",
+          minimum: 10,
+          maximum: 1000,
+          default: 150,
+          description: "Maximum tolerated slippage budget in basis points (10..1000, default 150 = 1.50%)",
+        },
+        demo: {
+          type: "boolean",
+          description: "Optional: use built-in deterministic 5-stock fixture dataset",
+        },
+      },
+      required: ["query"],
+    },
+    res: {
+      type: "object",
+      properties: {
+        schemaVersion: { type: "string" },
+        dataSource: { type: "string" },
+        executable: { type: "boolean" },
+        executionRegime: { type: "string", enum: ["SINGLE_CLIP_OPTIMAL", "TWAP_REQUIRED", "NO_LIQUIDITY"] },
+        token: { type: "object" },
+        orderParams: { type: "object" },
+        liquidityFilter: { type: "object" },
+        mathProofSummary: { type: "object" },
+        allocations: { type: "array", items: { type: "object" } },
+        strategies: { type: "object" },
+        multiplierAdvisory: { type: "object" },
+        summary: { type: "string" },
+        planDigest: { type: "string" },
+        disclaimer: { type: "string" },
+      },
+      required: [
+        "executable",
+        "executionRegime",
+        "token",
+        "orderParams",
+        "liquidityFilter",
+        "allocations",
+        "strategies",
+        "multiplierAdvisory",
+        "summary",
+        "planDigest",
+      ],
+    },
+  },
 };
 
 export function openApiSpec(origin: string, env: Env) {
@@ -231,7 +385,7 @@ export function openApiSpec(origin: string, env: Env) {
       description:
         "Autonomous Base B20 tokenized-stock due diligence, corporate-action multiplier drift & DEX liquidity routing MCP + x402 v2 Base-USDC API. Read-only analytics; zero private keys; not investment advice.",
       "x-guidance":
-        "Call POST /api/stock-inspect ($0.01), POST /api/stock-compare ($0.02), or POST /api/multiplier-radar ($0.01) using x402 Base USDC, or append ?sample=true for a free offline sample. Browse the free catalog at GET /api/catalog or connect MCP clients to POST /mcp.",
+        "Call POST /api/stock-inspect ($0.01), POST /api/stock-compare ($0.02), POST /api/multiplier-radar ($0.01), or POST /api/stock-execution-plan ($0.01) using x402 Base USDC, or append ?sample=true for a free offline sample. Browse the free catalog at GET /api/catalog or connect MCP clients to POST /mcp.",
       contact: { email: env.CONTACT_EMAIL || "xgbtxy@users.noreply.github.com" },
     },
     servers: [{ url: origin }],
@@ -267,6 +421,27 @@ async function attachSettlement(
   return new Response(res.body, { status: res.status, headers: h });
 }
 
+async function shouldSettleMcpResponse(res: Response): Promise<boolean> {
+  if (res.status !== 200) return false;
+  const ct = res.headers.get("content-type") || "";
+  if (!ct.includes("application/json")) return false;
+  try {
+    const body = await res.clone().json();
+    const items = Array.isArray(body) ? body : [body];
+    if (items.length === 0) return false;
+    for (const item of items) {
+      if (!item || typeof item !== "object") return false;
+      if ("error" in item && (item as { error?: unknown }).error) return false;
+      if (!("result" in item)) return false;
+      const result = (item as { result?: { isError?: unknown } }).result;
+      if (result && result.isError === true) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function handle(request: Request, env: Env, fetcher: typeof fetch = fetch): Promise<Response> {
   return withCors(await route(request, env, fetcher));
 }
@@ -282,7 +457,7 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
     );
   }
 
-  if (url.pathname === "/.well-known/x402") return Response.json(discoveryManifest(env));
+  if (url.pathname === "/.well-known/x402") return Response.json(discoveryManifest(env, url.origin));
   if (url.pathname === "/openapi.json") return Response.json(openApiSpec(url.origin, env));
 
   if (url.pathname === "/llms.txt") {
@@ -423,6 +598,16 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
   if (tool) {
     const gate = await gatePayment(request, env, tool, fetcher);
     if ("blocked" in gate) return gate.blocked;
+    if (Array.isArray(parsed) && parsed.length > 1) {
+      return Response.json(
+        {
+          jsonrpc: "2.0",
+          error: { code: -32600, message: "Paid tools/call cannot be batched; send one request per payment" },
+          id: null,
+        },
+        { status: 400 },
+      );
+    }
     settle = gate.settle;
   }
 
@@ -433,6 +618,9 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
   });
   await server.connect(transport);
   const res = await transport.handleRequest(request);
+  if (settle && !(await shouldSettleMcpResponse(res))) {
+    return res;
+  }
   return attachSettlement(res, settle);
 }
 

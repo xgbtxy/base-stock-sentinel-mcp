@@ -208,3 +208,120 @@ export interface MultiplierRadarReport {
   topSupplyLeaders: MultiplierRadarItem[];
   disclaimer: string;
 }
+
+export type ExecutionRegime = "SINGLE_CLIP_OPTIMAL" | "TWAP_REQUIRED" | "NO_LIQUIDITY";
+
+export interface PoolSplitAllocation {
+  poolAddress: string;
+  poolName: string;
+  dex: string;
+  reserveUsd: number;
+  oneSidedDepthUsd: number;
+  tokenPriceUsd: number;
+  weight: number;
+  weightPct: number;
+  allocationUsd: number;
+  trancheAllocationUsd: number;
+  poolSlippageBps: number;
+  tranchePoolSlippageBps: number;
+}
+
+export interface ExecutionStrategyComparison {
+  naiveSinglePool: {
+    poolAddress: string | null;
+    poolName: string | null;
+    dex: string | null;
+    oneSidedDepthUsd: number;
+    slippageBps: number;
+    slippagePct: number;
+    estimatedSlippageUsd: number;
+    estimatedOutputUsd: number;
+    withinBudget: boolean;
+  };
+  optimalMultiPoolSplit: {
+    eligiblePoolCount: number;
+    totalOneSidedDepthUsd: number;
+    equalizedMarginalRatio: number;
+    slippageBps: number;
+    slippagePct: number;
+    estimatedSlippageUsd: number;
+    estimatedOutputUsd: number;
+    withinBudget: boolean;
+  };
+  twapPlan: {
+    recommended: boolean;
+    trancheCount: number;
+    trancheClipUsd: number;
+    recommendedIntervalSeconds: number;
+    estimatedDurationMinutes: number;
+    maxSingleClipWithinBudgetUsd: number;
+    perTrancheSlippageBps: number;
+    perTrancheSlippagePct: number;
+    estimatedTotalSlippageUsd: number;
+    estimatedTotalOutputUsd: number;
+    withinBudget: boolean;
+    replenishmentAssumption: string;
+  };
+  savings: {
+    splitVsNaiveBps: number;
+    splitVsNaiveReductionPct: number;
+    splitVsNaiveUsd: number;
+    twapVsNaiveBps: number;
+    twapVsNaiveReductionPct: number;
+    twapVsNaiveUsd: number;
+    twapVsSplitBps: number;
+    twapVsSplitUsd: number;
+  };
+}
+
+export interface StockExecutionPlanReport {
+  schemaVersion: string;
+  generatedAt: string;
+  dataSource: DataSourceMode;
+  executable: boolean;
+  executionRegime: ExecutionRegime;
+  token: {
+    symbol: string;
+    name: string;
+    contractAddress: string;
+    decimals: number;
+    isin: string;
+    adgmIsin: string;
+  };
+  protocol: B20ChainConfig;
+  orderParams: {
+    clipUsd: number;
+    maxSlippageBps: number;
+    maxSlippagePct: number;
+    minRoutablePoolUsd: number;
+  };
+  liquidityFilter: {
+    observedPoolCount: number;
+    eligiblePoolCount: number;
+    filteredDustPoolCount: number;
+    totalEligibleLiquidityUsd: number;
+    totalOneSidedDepthUsd: number;
+    crossPoolSpreadBps: number;
+  };
+  mathProofSummary: {
+    model: "constant_product_one_sided_kkt_equal_ratio";
+    optimalityCondition: string;
+    equalizedDepthRatio: number;
+  };
+  allocations: PoolSplitAllocation[];
+  strategies: ExecutionStrategyComparison;
+  multiplierAdvisory: {
+    multiplier: number;
+    isAdjusted: boolean;
+    multiplierDriftBps: number;
+    multiplierDriftPct: number;
+    dexPriceUsd: number;
+    underlyingEquivalentUsd: number;
+    estimatedTokensBeforeSlippage: number;
+    impliedUnderlyingShares: number;
+    advisory: string;
+  };
+  summary: string;
+  planDigest: string;
+  disclaimer: string;
+}
