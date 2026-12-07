@@ -1,8 +1,31 @@
 # Submission: Base Stock Sentinel MCP (`v0.3.0`)
 
-**Competition:** Base Stocks Maxxing Season — **Agentic Stock Finance** Track  
+**Competition:** Base Stocks Maxxing Season — **Agentic Stock Finance** Track (`base.org/stocksmaxxing`)  
 **Built:** December 2026 (built cleanly from scratch for Base B20 Tokenized Stocks)  
 **Compliance Statement:** 100% read-only onchain analytics, corporate-action multiplier telemetry, and DEX liquidity split/TWAP simulation signals. Holds **zero private keys**, performs **no trade execution or brokerage**, does not solicit US securities transactions, and is **not investment advice**.
+
+---
+
+## Quick-Paste Submission Form (`base.org/stocksmaxxing`)
+
+| Form Field | Ready-to-Paste Value |
+| :--- | :--- |
+| **Project Name** | `Base Stock Sentinel MCP` |
+| **Track** | `Agentic Stock Finance` |
+| **One-liner** | `Autonomous, non-custodial Base B20 tokenized-stock due-diligence & KKT optimal multi-pool DEX split/TWAP execution planner MCP server settled per call in Base USDC via x402 v2.` |
+| **Live URL** | `https://base-stock-sentinel-mcp.yan8925298.workers.dev` |
+| **MCP Endpoint (Streamable HTTP)** | `https://base-stock-sentinel-mcp.yan8925298.workers.dev/mcp` |
+| **GitHub URL** | `https://github.com/xgbtxy/base-stock-sentinel-mcp` |
+| **Demo Video URL** | `https://github.com/xgbtxy/base-stock-sentinel-mcp/releases/download/v0.2.0/base-stock-sentinel-demo.mp4` |
+| **Official MCP Registry / Glama** | `io.github.xgbtxy/base-stock-sentinel-mcp` (`v0.3.0`) · `https://glama.ai/mcp/servers/xgbtxy/base-stock-sentinel-mcp` |
+| **Contact** | `xgbtxy@users.noreply.github.com` (`https://github.com/xgbtxy`) |
+| **Base Public Wallet Address (`payTo`)** | `0xdd816c84e34e1a4d28480ddd751224abc19be6c9` *(public recipient address only; zero private keys)* |
+
+**Onchain / Base Integration (copy-paste paragraph):**
+> Consumes the live paginated public Coinbase Base B20 Tokenized Stocks API (`api.coinbase.com/v1/tokenized-stocks` indexing 470+ Base chain `8453` equities + `/chains` protocol contracts: `policy_registry_address`, `token_supply_manager_address`, `token_factory_address`) paired with live Base DEX liquidity pools on Aerodrome Slipstream and Uniswap V3/V4 via GeckoTerminal with automatic zero-key DexScreener Base fallback. Normalizes corporate-action multiplier drift (`dexPrice / multiplier`), scores 0–100 structural liquidity/dispersion risk with a `NO SAFE PICK` guard, and computes provably optimal KKT multi-pool split weights (`dx_i ∝ R_i`) + TWAP tranching with SHA-256 digests. 100% read-only analytics with zero private keys and zero trade execution.
+
+**x402 Payment Details (copy-paste paragraph):**
+> Native **x402 v2** pay-per-call settlement on **Base mainnet (`eip155:8453`)** in official Circle USDC (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`) to public address `0xdd816c84e34e1a4d28480ddd751224abc19be6c9` via `https://x402.org/facilitator`. Paid routes return strict HTTP `402` + Base64 `PAYMENT-REQUIRED` headers before input validation: `POST /api/stock-inspect` (`$0.01`), `POST /api/stock-compare` (`$0.02`), `POST /api/multiplier-radar` (`$0.01`), and `POST /api/stock-execution-plan` (`$0.01`), with `?sample=true` for free deterministic evaluation. Full machine discovery at `/.well-known/x402`, `/openapi.json` (OpenAPI 3.1 + `x-payment-info`), `/llms.txt`, and `/mcp`.
 
 ---
 
