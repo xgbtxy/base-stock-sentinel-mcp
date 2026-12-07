@@ -38,13 +38,13 @@ beforeEach(() => {
 });
 
 describe("Base Stock Sentinel HTTP, x402 v2, OpenAPI, MCP & Terminal", () => {
-  it("keeps package.json, server.json, and SERVICE_VERSION synchronized (v0.2.0, description <= 100c)", () => {
+  it("keeps package.json, server.json, and SERVICE_VERSION synchronized (v0.3.0, description <= 100c)", () => {
     expect(pkg.name).toBe("base-stock-sentinel-mcp");
-    expect(pkg.version).toBe("0.2.0");
+    expect(pkg.version).toBe("0.3.0");
     expect(serverManifest.name).toBe("io.github.xgbtxy/base-stock-sentinel-mcp");
-    expect(serverManifest.version).toBe("0.2.0");
+    expect(serverManifest.version).toBe("0.3.0");
     expect(serverManifest.description.length).toBeLessThanOrEqual(100);
-    expect(SERVICE_VERSION).toBe("0.2.0");
+    expect(SERVICE_VERSION).toBe("0.3.0");
   });
 
   it("GET /health lists prices and read_only flag; 404/405/400 behave correctly", async () => {
@@ -52,7 +52,7 @@ describe("Base Stock Sentinel HTTP, x402 v2, OpenAPI, MCP & Terminal", () => {
     expect(r.status).toBe(200);
     expect(await r.json()).toMatchObject({
       name: "base-stock-sentinel-mcp",
-      version: "0.2.0",
+      version: "0.3.0",
       read_only: true,
       prices_usdc: {
         stock_inspect: "0.01",
@@ -78,7 +78,7 @@ describe("Base Stock Sentinel HTTP, x402 v2, OpenAPI, MCP & Terminal", () => {
     const llms = await handle(new Request("https://b20.test/llms.txt"), ENV);
     expect(llms.status).toBe(200);
     const txt = await llms.text();
-    expect(txt).toContain("base-stock-sentinel-mcp (v0.2.0)");
+    expect(txt).toContain("base-stock-sentinel-mcp (v0.3.0)");
     expect(txt).toContain("/api/stock-inspect");
     expect(txt).toContain("/api/stock-compare");
     expect(txt).toContain("/api/multiplier-radar");
@@ -131,7 +131,7 @@ describe("Base Stock Sentinel HTTP, x402 v2, OpenAPI, MCP & Terminal", () => {
     expect(m).toMatchObject({
       x402Version: 2,
       service: "base-stock-sentinel-mcp",
-      version: "0.2.0",
+      version: "0.3.0",
       network: "eip155:8453",
       asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
       payTo: ENV.PAY_TO,
@@ -177,7 +177,7 @@ describe("Base Stock Sentinel HTTP, x402 v2, OpenAPI, MCP & Terminal", () => {
     };
     expect(spec.openapi).toBe("3.1.0");
     expect(spec.info.title).toBe("base-stock-sentinel-mcp");
-    expect(spec.info.version).toBe("0.2.0");
+    expect(spec.info.version).toBe("0.3.0");
     expect(spec.info["x-guidance"]).toContain("/api/stock-execution-plan");
     expect(spec.info.contact.email).toBeTruthy();
     expect(spec.servers[0].url).toBe("https://b20.test");
@@ -369,7 +369,7 @@ describe("Base Stock Sentinel HTTP, x402 v2, OpenAPI, MCP & Terminal", () => {
     );
     expect(init.status).toBe(200);
     const initJson = (await init.json()) as { result: { serverInfo: { name: string; version: string } } };
-    expect(initJson.result.serverInfo).toMatchObject({ name: "base-stock-sentinel-mcp", version: "0.2.0" });
+    expect(initJson.result.serverInfo).toMatchObject({ name: "base-stock-sentinel-mcp", version: "0.3.0" });
 
     const notif = await handle(postMcp({ jsonrpc: "2.0", method: "notifications/initialized" }), ENV);
     expect(notif.status).toBe(202);
@@ -588,6 +588,7 @@ describe("Base Stock Sentinel HTTP, x402 v2, OpenAPI, MCP & Terminal", () => {
     expect(html).toContain(
       '<a href="https://glama.ai/mcp/connectors/io.github.xgbtxy/base-stock-sentinel-mcp" target="_blank" rel="noopener">Glama MCP Connector</a>',
     );
+    expect(html).toContain('data-ticker="SNDKc"');
     expect(html).toContain("Not investment advice");
     expect(html).not.toMatch(/<script[^>]+src=/i);
     expect(html).not.toMatch(/<link[^>]+href=["']https?:/i);
@@ -665,5 +666,200 @@ describe("Base Stock Sentinel HTTP, x402 v2, OpenAPI, MCP & Terminal", () => {
       expect(verifyOnlyCalls).toHaveLength(1);
       expect(verifyOnlyCalls[0].endsWith("/verify")).toBe(true);
     }
+  });
+
+  it("never silently substitutes GOOGLc on ?sample=true for live B20 stocks (SNDKc/TSLAc/AAPLc) and returns 404 on unknown tickers", async () => {
+    const sndkToken = {
+      contract_address: "0xb200000000000000000000397293Cb8cda9a10c5",
+      symbol: "SNDKc",
+      name: "Sandisk Corporation",
+      decimals: 8,
+      icon_url: "https://metadata.coinbase.com/equity_icons/sndk.png",
+      total_supply: 2346.78853669,
+      isin: "US80004C2008",
+      multiplier: 8,
+      description: "Sandisk Corporation B20 Tokenized Stock",
+      first_mint_date: "2026-09-03T18:13:27Z",
+      adgm_isin: "AE000A4AWGU5",
+    };
+    const tslaToken = {
+      contract_address: "0xb2000000000000000000001e800a7f5189430cD0",
+      symbol: "TSLAc",
+      name: "Tesla Inc.",
+      decimals: 8,
+      icon_url: "https://metadata.coinbase.com/equity_icons/tsla.png",
+      total_supply: 6153.29066844,
+      isin: "US88160R1014",
+      multiplier: 1,
+      description: "Tesla Inc. B20 Tokenized Stock",
+      first_mint_date: "2026-09-03T18:16:27Z",
+      adgm_isin: "AE000A4AWG09",
+    };
+
+    const mockLiveAndDexScreener = (async (input: string | URL | Request) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.endsWith("/verify")) return Response.json({ isValid: true });
+      if (u.endsWith("/settle")) throw new Error("must not settle on 404");
+      if (u === "https://api.coinbase.com/v1/tokenized-stocks") {
+        return Response.json({ tokens: [sndkToken], next_page_token: "p2" });
+      }
+      if (u === "https://api.coinbase.com/v1/tokenized-stocks?page_token=p2") {
+        return Response.json({ tokens: [tslaToken], next_page_token: null });
+      }
+      if (u === "https://api.coinbase.com/v1/tokenized-stocks/chains") {
+        return Response.json({
+          chains: [
+            {
+              chain_id: "8453",
+              chain: "base",
+              policy_registry_address: "0x8453000000000000000000000000000000000002",
+              token_supply_manager_address: "0xD1Ca4dAcdf3231011D175351f1f02D15C7c5664C",
+              token_factory_address: "0x4bA3E29E254F25E94E61C4c9d67b37027331534D",
+            },
+          ],
+        });
+      }
+      // Simulate GeckoTerminal 429 -> triggers DexScreener Base fallback
+      if (u.includes("api.geckoterminal.com")) {
+        return new Response("rate limited", { status: 429 });
+      }
+      if (u === `https://api.dexscreener.com/latest/dex/tokens/${sndkToken.contract_address.toLowerCase()}`) {
+        return Response.json({
+          pairs: [
+            {
+              chainId: "base",
+              dexId: "aero",
+              pairAddress: "0x2836e062a3fe75943a7F4A552E2365b98E414E75",
+              baseToken: { address: sndkToken.contract_address, symbol: "SNDKc" },
+              quoteToken: { address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", symbol: "USDC" },
+              priceUsd: "815.73",
+              liquidity: { usd: 984_989.34 },
+              volume: { h24: 14_217_017.56 },
+              txns: { h24: { buys: 500, sells: 480 } },
+            },
+          ],
+        });
+      }
+      if (u === `https://api.dexscreener.com/latest/dex/tokens/${tslaToken.contract_address.toLowerCase()}`) {
+        return Response.json({
+          pairs: [
+            {
+              chainId: "base",
+              dexId: "uniswap",
+              labels: ["v4"],
+              pairAddress: "0x342af3dc58e331704cd79b187098e43cc7bf76b7938e3bf63aa1b2f3b2d9e965",
+              baseToken: { address: tslaToken.contract_address, symbol: "TSLAc" },
+              quoteToken: { address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", symbol: "USDC" },
+              priceUsd: "411.96",
+              liquidity: { usd: 44_605.86 },
+              volume: { h24: 7_640.22 },
+              txns: { h24: { buys: 20, sells: 18 } },
+            },
+          ],
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    // 1) AAPLc on ?sample=true matches calibrated fixture with REAL onchain address and ZERO outbound fetches
+    const mustNotFetch = (async () => {
+      throw new Error("fixture match must not fetch");
+    }) as unknown as typeof fetch;
+    const aaplRes = await handle(
+      new Request("https://b20.test/api/stock-inspect?sample=true", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ query: "AAPLc" }),
+      }),
+      ENV,
+      mustNotFetch,
+    );
+    expect(aaplRes.status).toBe(200);
+    const aaplJson = (await aaplRes.json()) as { token: { symbol: string; contractAddress: string }; pricing: { multiplier: number } };
+    expect(aaplJson.token.symbol).toBe("AAPLc");
+    expect(aaplJson.token.contractAddress).toBe("0xb200000000000000000000C2e324d24d7eEcd1fb");
+    expect(aaplJson.pricing.multiplier).toBeCloseTo(1.0005003893, 6);
+
+    // 2) SNDKc on ?sample=true resolves live paginated catalog + DexScreener Base fallback (NEVER silently becomes GOOGLc!)
+    const sndkRes = await handle(
+      new Request("https://b20.test/api/stock-inspect?sample=true", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ query: "SNDKc" }),
+      }),
+      ENV,
+      mockLiveAndDexScreener,
+    );
+    expect(sndkRes.status).toBe(200);
+    const sndkJson = (await sndkRes.json()) as {
+      dataSource: string;
+      token: { symbol: string; contractAddress: string };
+      pricing: { multiplier: number; dexPriceUsd: number; underlyingEquivalentUsd: number };
+      liquidity: { totalLiquidityUsd: number };
+    };
+    expect(sndkJson.dataSource).toBe("live");
+    expect(sndkJson.token.symbol).toBe("SNDKc");
+    expect(sndkJson.token.contractAddress).toBe("0xb200000000000000000000397293Cb8cda9a10c5");
+    expect(sndkJson.pricing.multiplier).toBe(8);
+    expect(sndkJson.pricing.dexPriceUsd).toBe(815.73);
+    expect(sndkJson.pricing.underlyingEquivalentUsd).toBeCloseTo(815.73 / 8, 2);
+    expect(sndkJson.liquidity.totalLiquidityUsd).toBeCloseTo(984_989.34, 1);
+
+    // 3) SNDKc on stock-execution-plan?sample=true and SNDKc vs TSLAc on stock-compare?sample=true never become GOOGLc
+    const sndkPlanRes = await handle(
+      new Request("https://b20.test/api/stock-execution-plan?sample=true", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ query: "SNDKc", clip_usd: 25000 }),
+      }),
+      ENV,
+      mockLiveAndDexScreener,
+    );
+    expect(sndkPlanRes.status).toBe(200);
+    expect(((await sndkPlanRes.json()) as { token: { symbol: string } }).token.symbol).toBe("SNDKc");
+
+    const cmpRes = await handle(
+      new Request("https://b20.test/api/stock-compare?sample=true", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ queries: ["SNDKc", "TSLAc"] }),
+      }),
+      ENV,
+      mockLiveAndDexScreener,
+    );
+    expect(cmpRes.status).toBe(200);
+    const cmpJson = (await cmpRes.json()) as { ranked: Array<{ symbol: string }> };
+    expect(cmpJson.ranked.map((r) => r.symbol).sort()).toEqual(["SNDKc", "TSLAc"]);
+
+    // 4) Unknown ticker returns explicit HTTP 404 (on both ?sample=true and paid calls, with ZERO settlement)
+    for (const [path, body] of [
+      ["/api/stock-inspect?sample=true", { query: "NO_SUCH_B20" }],
+      ["/api/stock-execution-plan?sample=true", { query: "NO_SUCH_B20", clip_usd: 10000 }],
+      ["/api/stock-compare?sample=true", { queries: ["SNDKc", "NO_SUCH_B20"] }],
+    ] as const) {
+      const unk = await handle(
+        new Request(`https://b20.test${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+        ENV,
+        mockLiveAndDexScreener,
+      );
+      expect(unk.status, path).toBe(404);
+      expect(((await unk.json()) as { error: string }).error).toMatch(/not found/i);
+    }
+
+    const paidUnknown = await handle(
+      new Request("https://b20.test/api/stock-inspect", {
+        method: "POST",
+        headers: { "content-type": "application/json", "PAYMENT-SIGNATURE": payHeader },
+        body: JSON.stringify({ query: "NO_SUCH_B20" }),
+      }),
+      ENV,
+      mockLiveAndDexScreener,
+    );
+    expect(paidUnknown.status).toBe(404);
+    expect(paidUnknown.headers.get("PAYMENT-RESPONSE")).toBeNull();
   });
 });

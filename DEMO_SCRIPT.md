@@ -1,4 +1,4 @@
-# Base Stock Sentinel MCP (`v0.2.0`) — Loom Demo Script & Build-in-Public Copy
+# Base Stock Sentinel MCP (`v0.3.0`) — Loom Demo Script & Build-in-Public Copy
 
 > **Target Duration:** `<= 2:30` (150 seconds)  
 > **Live Production URL:** `https://base-stock-sentinel-mcp.yan8925298.workers.dev`  
@@ -10,9 +10,9 @@
 ## Part 1 — 2.5-Minute Loom Video Walkthrough Script
 
 ### `0:00 – 0:25` · The Problem: Two Traps Breaking AI Agents on Tokenized Stocks
-- **Screen:** Open `https://base-stock-sentinel-mcp.yan8925298.workers.dev` in dark browser view. Point to the `v0.2.0 · eip155:8453 · USDC x402 v2` header pills and compliance banner.
+- **Screen:** Open `https://base-stock-sentinel-mcp.yan8925298.workers.dev` in dark browser view. Point to the `v0.3.0 · eip155:8453 · USDC x402 v2` header pills and compliance banner.
 - **Voiceover:**
-  > "Hi Base judges — this is **Base Stock Sentinel MCP v0.2.0**, built for the Base Stocks Maxxing Agentic Stock Finance track. Today ~100 Coinbase B20 tokenized equities trade on Base DEXs like Aerodrome Slipstream and Uniswap V3, but naive AI agents hit two nasty traps: first, **corporate-action multiplier drift** (`multiplier != 1` from reinvested dividends or splits, which skews raw DEX prices vs underlying shares); second, **fragmented DEX pool depth**, where dumping a single clip into one pool burns hundreds of basis points in avoidable slippage."
+  > "Hi Base judges — this is **Base Stock Sentinel MCP v0.3.0**, built for the Base Stocks Maxxing Agentic Stock Finance track. Today 470+ Coinbase B20 tokenized equities trade on Base DEXs like Aerodrome Slipstream and Uniswap V3, but naive AI agents hit two nasty traps: first, **corporate-action multiplier drift** (`multiplier != 1` from reinvested dividends or splits, which skews raw DEX prices vs underlying shares); second, **fragmented DEX pool depth**, where dumping a single clip into one pool burns hundreds of basis points in avoidable slippage."
 
 ### `0:25 – 0:55` · Live Coinbase B20 Catalog & Corporate-Action Multiplier Radar
 - **Screen:** Click **Live Catalog Scan** and **Multiplier Drift Radar**, then click the **`GOOGLc (drift)`** chip and **`THINc (trap)`** chip.
@@ -40,9 +40,9 @@
 
 ### Option A — Single High-Signal Launch Post
 ```text
-Shipped Base Stock Sentinel MCP v0.2.0 for @buildonbase Stocks Maxxing! 🛡️📈
+Shipped Base Stock Sentinel MCP v0.3.0 for @buildonbase Stocks Maxxing! 🛡️📈
 
-100% read-only due-diligence & liquidity routing intelligence for ~100 Coinbase Base B20 tokenized stocks — settled per call in Base USDC via x402 v2:
+100% read-only due-diligence & liquidity routing intelligence for 470+ Coinbase Base B20 tokenized stocks — settled per call in Base USDC via x402 v2:
 
 • Corporate-action multiplier drift radar (dexPrice / multiplier)
 • KKT optimal multi-pool split (dx_i ∝ R_i) across Aerodrome & Uniswap V3 + TWAP planner
@@ -55,7 +55,7 @@ Code (MIT): https://github.com/xgbtxy/base-stock-sentinel-mcp
 
 ### Option B — 3-Post Technical Thread
 ```text
-1/3 Built Base Stock Sentinel MCP v0.2.0 for @buildonbase Agentic Stock Finance 🛠️
+1/3 Built Base Stock Sentinel MCP v0.3.0 for @buildonbase Agentic Stock Finance 🛠️
 
 AI agents researching Coinbase B20 tokenized stocks on Base hit two hidden traps:
 1. Corporate-action multiplier drift (multiplier != 1 from dividends/splits)

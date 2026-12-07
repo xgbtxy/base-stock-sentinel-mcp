@@ -9,6 +9,7 @@ import {
   PRICES,
   runPaidTool,
   SERVICE_VERSION,
+  TokenNotFoundError,
   TOOL_DESCRIPTIONS,
   type PaidTool,
 } from "./tools.js";
@@ -108,7 +109,7 @@ export function discoveryManifest(
       url: `${safeOrigin}/api/catalog`,
       priceUsd: "0",
       paid: false,
-      description: "Free Coinbase Base B20 catalog (~100 tokenized stocks) + corporate-action multiplier drift highlights",
+      description: "Free full paginated Coinbase Base B20 catalog (470+ tokenized stocks) + corporate-action multiplier drift highlights",
     },
     "/openapi.json": {
       method: "GET",
@@ -257,7 +258,7 @@ const API_SCHEMAS: Record<PaidTool, { req: unknown; res: unknown }> = {
         limit: {
           type: "integer",
           minimum: 1,
-          maximum: 100,
+          maximum: 500,
           description: "Max B20 tokens to return (default 25)",
         },
         search: {
@@ -372,6 +373,7 @@ export function openApiSpec(origin: string, env: Env) {
             content: { "application/json": { schema: API_SCHEMAS[tool].res } },
           },
           "402": { description: "Payment Required (x402 v2 Base USDC)" },
+          "404": { description: "Unknown Base B20 ticker not found in catalog" },
         },
       },
     };
@@ -522,11 +524,13 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
     const demo = url.searchParams.get("demo") === "1" || url.searchParams.get("demo") === "true";
     const onlyAdjusted = url.searchParams.get("only_adjusted") === "true";
     const search = url.searchParams.get("search") ?? "";
+    const rawLimit = Number(url.searchParams.get("limit"));
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(500, Math.trunc(rawLimit)) : 100;
     const catalog = await fetchB20Catalog({ demo }, fetcher);
     const radar = buildMultiplierRadar(catalog.tokens, catalog.chain, catalog.dataSource, {
       onlyAdjusted,
       search,
-      limit: 100,
+      limit,
     });
     return Response.json({
       schemaVersion: radar.schemaVersion,
@@ -573,7 +577,8 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
     try {
       out = await runPaidTool(apiTool, sampleQuery ? { ...body, sample: true } : body, fetcher);
     } catch (err) {
-      return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 400 });
+      const status = err instanceof TokenNotFoundError ? 404 : 400;
+      return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status });
     }
     return attachSettlement(Response.json(out), settle);
   }

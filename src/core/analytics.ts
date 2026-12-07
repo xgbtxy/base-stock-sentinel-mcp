@@ -17,7 +17,7 @@ import {
   type StockInspectReport,
 } from "./types.js";
 
-export const ANALYTICS_SCHEMA_VERSION = "0.2.0";
+export const ANALYTICS_SCHEMA_VERSION = "0.3.0";
 export const SLIPPAGE_TIERS_USD = [1_000, 10_000, 50_000] as const;
 export const SAFE_SLIPPAGE_PCT = 1.5;
 export const MIN_ROUTABLE_POOL_USD = 500;
@@ -427,7 +427,7 @@ export function buildMultiplierRadar(
     ? Math.max(0, options.minDriftBps)
     : 0;
   const limit = typeof options.limit === "number" && Number.isFinite(options.limit)
-    ? Math.max(1, Math.min(100, Math.trunc(options.limit)))
+    ? Math.max(1, Math.min(500, Math.trunc(options.limit)))
     : 25;
   const search = typeof options.search === "string" ? options.search.trim().toLowerCase() : "";
 

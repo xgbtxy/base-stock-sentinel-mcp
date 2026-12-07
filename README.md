@@ -1,4 +1,4 @@
-# Base Stock Sentinel MCP (`base-stock-sentinel-mcp` · `v0.2.0`)
+# Base Stock Sentinel MCP (`base-stock-sentinel-mcp` · `v0.3.0`)
 
 Autonomous **Base B20 tokenized-stock due diligence**, **corporate-action multiplier drift radar**, and **KKT optimal multi-pool DEX execution split & TWAP planner** — built for AI agents over **Streamable HTTP MCP** and **x402 v2 Base-USDC** micropayments on Cloudflare Workers.
 
@@ -17,13 +17,13 @@ Onchain tokenized equities on Base (**Coinbase B20 Tokenized Stocks**) introduce
 1. **Corporate-Action Multiplier Drift (`multiplier != 1`)**: B20 tokens adjust their share-to-token ratio (`multiplier`) for reinvested dividends, stock splits, and corporate actions (e.g., `GOOGLc` at `1.000377...`, `SANc` at `1.01057...`, `SNDKc` at `8.0`). Comparing raw DEX token price directly against an underlying stock quote misprices the asset unless normalized by `dexPrice / multiplier`.
 2. **Fragmented Base DEX Liquidity & Single-Pool Slippage**: Liquidity splits across **Aerodrome Slipstream** and **Uniswap V3** pools on Base with varying fee tiers, spreads, and one-sided depth $R_i = \text{reserveUsd}_i / 2$. Under constant-product impact $\text{impact}_i(dx_i) = dx_i / (R_i + dx_i)$, KKT concavity optimization proves that allocating $dx_i \propto R_i$ ($w_i = R_i / \sum_j R_j$) equalizes marginal output $(R_{\text{total}} / (R_{\text{total}} + D))^2$ and average slippage $D / (R_{\text{total}} + D)$ across all routable pools ($\ge \$500$ TVL), strictly beating naive single-pool routing whenever $K \ge 2$ pools exist — and slicing oversized clips into **TWAP tranches** whenever single-shot impact exceeds `max_slippage_bps`.
 
-**Base Stock Sentinel** combines live public Coinbase B20 metadata with live GeckoTerminal Base DEX pool telemetry to deliver deterministic, SHA-256 attested due-diligence and execution-planning reports in one MCP or REST call.
+**Base Stock Sentinel** combines the full paginated public Coinbase B20 catalog (`470+` Base equities across `next_page_token`) with live GeckoTerminal Base DEX pool telemetry and automatic zero-key **DexScreener Base API** fallback to deliver deterministic, SHA-256 attested due-diligence and execution-planning reports in one MCP or REST call.
 
 ## Public Zero-Key Data Sources
 
-- **Coinbase B20 Tokenized Stocks API**: `GET https://api.coinbase.com/v1/tokenized-stocks` & `GET https://api.coinbase.com/v1/tokenized-stocks/chains` (Base `8453` protocol contracts + ~100 B20 equities)
-- **GeckoTerminal Base DEX API**: `GET https://api.geckoterminal.com/api/v2/networks/base/tokens/{address}/pools` (Aerodrome / Uniswap V3 reserves, 24h volume, buys/sells, FDV, price changes)
-- **Deterministic Offline Fixtures (`?demo=1` / `sample: true`)**: 5 structured B20 samples (`NVDAc`, `GOOGLc` with non-1 multiplier, `MSTRc`, `AAPLc`, and `THINc` ultra-thin liquidity trap) for zero-network verification and graceful 429 fallback.
+- **Coinbase B20 Tokenized Stocks API**: `GET https://api.coinbase.com/v1/tokenized-stocks` (full multi-page `next_page_token` aggregation with Cloudflare Edge + TTL caching, indexing **470+ B20 equities** including `NVDAc`, `AAPLc`, `GOOGLc`, `SNDKc`, `PMc`, `INFYc`, `TSLAc`) & `GET https://api.coinbase.com/v1/tokenized-stocks/chains` (Base `8453` protocol contracts)
+- **GeckoTerminal Base DEX API + DexScreener Base Fallback**: Primary `GET https://api.geckoterminal.com/api/v2/networks/base/tokens/{address}/pools`, automatically falling back to `GET https://api.dexscreener.com/latest/dex/tokens/{address}` (and `/search?q={symbol}` strictly filtered by `chainId === "base"` and exact B20 contract address) on HTTP 429, upstream error, or empty pools (Aerodrome / Uniswap V3 & V4 reserves, 24h volume, buys/sells, FDV, price changes)
+- **Deterministic Offline Fixtures (`?demo=1` / `sample: true`)**: 5 calibrated Base B20 fixtures (`NVDAc`, `GOOGLc`, `MSTRc`, `AAPLc` at on-chain `0xb200000000000000000000C2e324d24d7eEcd1fb`, and `THINc` ultra-thin liquidity trap) for zero-network verification, while `?sample=true` resolves any of the 470+ live catalog tickers (e.g., `SNDKc`, `TSLAc`, `SANc`) directly and returns explicit HTTP `404` on unknown symbols instead of silent substitution.
 
 ## Endpoints & Pricing (Base `eip155:8453` USDC via x402 v2)
 
@@ -85,6 +85,7 @@ curl -i -sS -X POST "http://localhost:8787/api/stock-execution-plan" \
 ```
 
 - **Glama MCP Connector**: [io.github.xgbtxy/base-stock-sentinel-mcp](https://glama.ai/mcp/connectors/io.github.xgbtxy/base-stock-sentinel-mcp)
+- **Glama MCP Server**: [xgbtxy/base-stock-sentinel-mcp](https://glama.ai/mcp/servers/xgbtxy/base-stock-sentinel-mcp) [![Glama MCP Score](https://glama.ai/mcp/servers/xgbtxy/base-stock-sentinel-mcp/badges/score.svg)](https://glama.ai/mcp/servers/xgbtxy/base-stock-sentinel-mcp)
 - **Demo Walkthrough & Build-in-Public Script**: see [DEMO_SCRIPT.md](./DEMO_SCRIPT.md)
 
 ## License

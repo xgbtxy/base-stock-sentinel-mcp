@@ -1,14 +1,18 @@
+import { fetchDexScreenerBasePools } from "./dexscreener.js";
 import { getFixturePools } from "./fixtures.js";
 import type { DataSourceMode, DexPool } from "./types.js";
 
 const GECKO_BASE_POOLS_PREFIX = "https://api.geckoterminal.com/api/v2/networks/base/tokens/";
 const POOL_CACHE_TTL_MS = 60 * 1000;
 const FETCH_TIMEOUT_MS = 8_000;
-const USER_AGENT = "base-stock-sentinel-mcp/0.2.0 (+https://github.com/xgbtxy/base-stock-sentinel-mcp)";
+const USER_AGENT = "base-stock-sentinel-mcp/0.3.0 (+https://github.com/xgbtxy/base-stock-sentinel-mcp)";
+
+export type PoolProvider = "geckoterminal" | "dexscreener" | "fixture";
 
 interface PoolCacheEntry {
   fetchedAt: number;
   pools: DexPool[];
+  provider: PoolProvider;
 }
 
 const poolCache = new Map<string, PoolCacheEntry>();
@@ -76,11 +80,12 @@ function parseGeckoPool(item: Record<string, unknown>, tokenAddrLower: string): 
 export interface TokenPoolsResult {
   pools: DexPool[];
   dataSource: DataSourceMode;
+  provider?: PoolProvider;
 }
 
 export async function fetchTokenPools(
   contractAddress: string,
-  options: { demo?: boolean; bypassCache?: boolean } = {},
+  options: { demo?: boolean; bypassCache?: boolean; symbol?: string } = {},
   fetcher: typeof fetch = fetch,
 ): Promise<TokenPoolsResult> {
   const trimmed = contractAddress.trim();
@@ -93,6 +98,7 @@ export async function fetchTokenPools(
     return {
       pools: getFixturePools(addrLower).sort((a, b) => b.reserveUsd - a.reserveUsd),
       dataSource: "fixture_demo",
+      provider: "fixture",
     };
   }
 
@@ -102,6 +108,7 @@ export async function fetchTokenPools(
     return {
       pools: cached.pools.map((p) => ({ ...p })),
       dataSource: "live",
+      provider: cached.provider,
     };
   }
 
@@ -109,33 +116,64 @@ export async function fetchTokenPools(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
+  let geckoOk = false;
+  let geckoPools: DexPool[] = [];
+
   try {
     const res = await fetcher(url, {
       method: "GET",
       headers: { accept: "application/json", "user-agent": USER_AGENT },
       signal: controller.signal,
     });
-    if (!res.ok) throw new Error(`GeckoTerminal HTTP ${res.status}`);
-
-    const json = (await res.json()) as { data?: unknown };
-    const rawItems = Array.isArray(json?.data) ? (json.data as Record<string, unknown>[]) : [];
-    const pools = rawItems
-      .map((item) => (item && typeof item === "object" ? parseGeckoPool(item, addrLower) : null))
-      .filter((p): p is DexPool => p !== null)
-      .sort((a, b) => b.reserveUsd - a.reserveUsd);
-
-    poolCache.set(addrLower, { fetchedAt: now, pools });
-    return {
-      pools: pools.map((p) => ({ ...p })),
-      dataSource: "live",
-    };
+    if (res.ok) {
+      const json = (await res.json()) as { data?: unknown };
+      const rawItems = Array.isArray(json?.data) ? (json.data as Record<string, unknown>[]) : [];
+      geckoPools = rawItems
+        .map((item) => (item && typeof item === "object" ? parseGeckoPool(item, addrLower) : null))
+        .filter((p): p is DexPool => p !== null)
+        .sort((a, b) => b.reserveUsd - a.reserveUsd);
+      geckoOk = true;
+    }
   } catch {
-    const fallback = getFixturePools(addrLower).sort((a, b) => b.reserveUsd - a.reserveUsd);
-    return {
-      pools: fallback,
-      dataSource: "fixture_fallback",
-    };
+    geckoOk = false;
   } finally {
     clearTimeout(timer);
   }
+
+  if (geckoOk && geckoPools.length > 0) {
+    poolCache.set(addrLower, { fetchedAt: now, pools: geckoPools, provider: "geckoterminal" });
+    return {
+      pools: geckoPools.map((p) => ({ ...p })),
+      dataSource: "live",
+      provider: "geckoterminal",
+    };
+  }
+
+  // Automatic fallback to DexScreener Base API when GeckoTerminal rate-limits (429), errors, or returns empty pools
+  const ds = await fetchDexScreenerBasePools(addrLower, { symbol: options.symbol }, fetcher);
+  if (ds.ok && ds.pools.length > 0) {
+    poolCache.set(addrLower, { fetchedAt: now, pools: ds.pools, provider: "dexscreener" });
+    return {
+      pools: ds.pools.map((p) => ({ ...p })),
+      dataSource: "live",
+      provider: "dexscreener",
+    };
+  }
+
+  if (geckoOk || ds.ok) {
+    const provider: PoolProvider = ds.ok ? "dexscreener" : "geckoterminal";
+    poolCache.set(addrLower, { fetchedAt: now, pools: [], provider });
+    return {
+      pools: [],
+      dataSource: "live",
+      provider,
+    };
+  }
+
+  const fallback = getFixturePools(addrLower).sort((a, b) => b.reserveUsd - a.reserveUsd);
+  return {
+    pools: fallback,
+    dataSource: "fixture_fallback",
+    provider: "fixture",
+  };
 }

@@ -1,4 +1,4 @@
-# Submission: Base Stock Sentinel MCP (`v0.2.0`)
+# Submission: Base Stock Sentinel MCP (`v0.3.0`)
 
 **Competition:** Base Stocks Maxxing Season — **Agentic Stock Finance** Track  
 **Built:** December 2026 (built cleanly from scratch for Base B20 Tokenized Stocks)  
@@ -15,22 +15,22 @@ An autonomous, non-custodial **Base B20 tokenized-stock due-diligence & KKT mult
 ## Alignment with Judging Criteria
 
 ### 1. Onchain Traction & Real Base B20 Ecosystem Utility
-- **Native Base B20 Integration**: Consumes live public Coinbase Base B20 endpoints (`api.coinbase.com/v1/tokenized-stocks` + `/chains`, surfacing all ~100 B20 equities and Base `8453` protocol contracts: `policy_registry_address`, `token_supply_manager_address`, `token_factory_address`) paired with live Base DEX liquidity pools on **Aerodrome Slipstream** & **Uniswap V3** via GeckoTerminal.
+- **Native Base B20 Integration**: Consumes live public Coinbase Base B20 endpoints (`api.coinbase.com/v1/tokenized-stocks` with full `next_page_token` pagination + Cloudflare Edge/TTL caching surfacing all **470+ B20 equities** plus `/chains` Base `8453` protocol contracts: `policy_registry_address`, `token_supply_manager_address`, `token_factory_address`) paired with live Base DEX liquidity pools on **Aerodrome Slipstream** & **Uniswap V3/V4** via GeckoTerminal with automatic zero-key **DexScreener Base API** fallback.
 - **4 Native Base USDC Agentic Tools (`x402 v2`)**: Every analytical endpoint (`POST /api/stock-inspect` `$0.01`, `POST /api/stock-compare` `$0.02`, `POST /api/multiplier-radar` `$0.01`, `POST /api/stock-execution-plan` `$0.01`) and `POST /mcp` settles directly in **Base USDC (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`)** on `eip155:8453` with zero API keys, zero accounts, and zero Stripe lock-in.
 - **100% Ecosystem Directory Compliance**:
   - `/.well-known/x402` exposes dynamic `resources` (all 4 full paid URLs), `endpoints` (free + paid map), and `tools` — simultaneously compatible with **x402scan**, **gold-402**, and **x402.new**.
   - `/openapi.json` ships strict OpenAPI 3.1 schemas, `x-payment-info` (`$0.010000` / `$0.020000`), and `402`-before-validation across all 4 routes.
-  - All MCP tools declare standard MCP `annotations` (`readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true`) for **Glama A-Grade** inspection, paired with Official MCP Registry `server.json` (`v0.2.0`) and homepage Glama connector backlink.
+  - All MCP tools declare standard MCP `annotations` (`readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true`) for **Glama A-Grade** inspection, paired with Official MCP Registry `server.json` (`v0.3.0`) and homepage Glama connector backlink.
 
 ### 2. Product Quality & Deterministic Financial Engineering
 - **KKT Optimal Multi-Pool Split & TWAP Planner (`stock_execution_plan` in `src/core/analytics.ts`)**:
   - Models constant-product one-sided depth $R_i = \text{reserveUsd}_i / 2$ across routable Base DEX pools ($\ge \$500$ TVL, automatically excluding dust traps).
   - Applies KKT concavity optimization ($\max \sum_i \frac{R_i dx_i}{R_i + dx_i}$ s.t. $\sum_i dx_i = D$) to allocate $dx_i^* = D \cdot \frac{R_i}{R_{\text{total}}}$, equalizing every pool's impact to $\frac{D}{R_{\text{total}} + D} < \frac{D}{R_1 + D}$.
   - Automatically derives minimum **TWAP tranche count & per-tranche clip** whenever single-shot optimal split exceeds `max_slippage_bps`, reporting exact **bps & USD savings** across **Naive Single-Pool vs Optimal Multi-Pool Split vs Split + TWAP**, with B20 multiplier drift advisories and a canonical **SHA-256 `planDigest`**.
-- **B20 Corporate-Action Multiplier Adjustment**: Computes `underlyingEquivalentUsd = dexPriceUsd / multiplier`, flags `MULTIPLIER_DRIFT` in basis points, and classifies corporate actions into `DIVIDEND_REINVEST` vs `SPLIT_OR_MAJOR_ADJUSTMENT` (catching real live B20 tokens like `GOOGLc`, `SANc`, `NOKc`, `SNDKc`).
+- **B20 Corporate-Action Multiplier Adjustment**: Computes `underlyingEquivalentUsd = dexPriceUsd / multiplier`, flags `MULTIPLIER_DRIFT` in basis points, and classifies corporate actions into `DIVIDEND_REINVEST` vs `SPLIT_OR_MAJOR_ADJUSTMENT` (catching all live adjusted B20 tokens across the 470+ universe including `SNDKc 8x`, `PMc 1.5588x`, `INFYc 1.0216x`, `SANc 1.0106x`, `NVDAc`, `AAPLc`, `GOOGLc`).
 - **Composite 0–100 Risk Engine + `NO SAFE PICK` Guard**: Detects `MULTIPLIER_DRIFT`, `THIN_LIQUIDITY`, `CROSS_POOL_DISPERSION`, `HIGH_TURNOVER`, `SINGLE_POOL_CONCENTRATION`, and `SUPPLY_MISMATCH`, refusing to recommend a route in `stock_compare` when all candidates are `HIGH` or `CRITICAL`.
-- **Zero-CDN Dark Interactive Terminal (`GET /`)**: Features 1-click ticker chips (`NVDAc`, `GOOGLc`, `MSTRc`, `AAPLc`, `THINc`), **Execution Split & TWAP Simulator** (`$10k / $25k / $50k` presets + pure inline SVG 3-strategy comparison chart), **3-Tier Slippage SVG**, **Live Catalog & Multiplier Radar**, **1-Click Compare Matrix**, **Inspect Live 402**, and copyable **Claude/Cursor MCP configs**.
-- **Security & Reliability**: Strict query & numeric range validation blocks SSRF/path traversal before any upstream fetch; payment settlement is never triggered on `400` validation errors; 100% deterministic offline fixtures (`?demo=1` / `?sample=true`) guarantee zero-flake tests and graceful 429 fallback.
+- **Zero-CDN Dark Interactive Terminal (`GET /`)**: Features 1-click ticker chips (`NVDAc`, `GOOGLc`, `MSTRc`, `AAPLc`, `SNDKc (8x)`, `THINc`), **Execution Split & TWAP Simulator** (`$10k / $25k / $50k` presets + pure inline SVG 3-strategy comparison chart), **3-Tier Slippage SVG**, **Live Catalog & Multiplier Radar** (470+ tokens), **1-Click Compare Matrix**, **Inspect Live 402**, and copyable **Claude/Cursor MCP configs**.
+- **Security & Reliability**: Strict query & numeric range validation blocks SSRF/path traversal before any upstream fetch; unknown tickers return explicit HTTP `404` instead of silent substitution; payment settlement is never triggered on `400`/`404` errors; automatic GeckoTerminal -> DexScreener Base fallback plus calibrated offline fixtures guarantee resilient operation.
 
 ### 3. Build-in-Public & Reproducible Verification
 ```bash
@@ -60,6 +60,7 @@ AI Agent (Claude / Cursor / x402 Client) or Browser
    ├── POST /api/stock-execution-plan  -> $0.01 Base USDC (or ?sample=true $0)
    └── POST /mcp                       -> Streamable HTTP MCP (4 annotated paid tools + free sample_tools)
          │
-         ├── Coinbase B20 Public API (api.coinbase.com/v1/tokenized-stocks + /chains)
-         └── GeckoTerminal Base DEX API (api.geckoterminal.com/api/v2/networks/base/tokens/{addr}/pools)
+         ├── Coinbase B20 Public API (api.coinbase.com/v1/tokenized-stocks paginated + /chains)
+         ├── GeckoTerminal Base DEX API (api.geckoterminal.com/api/v2/networks/base/tokens/{addr}/pools)
+         └── DexScreener Base Fallback (api.dexscreener.com/latest/dex/tokens/{addr} + /search)
 ```

@@ -10,11 +10,15 @@ import {
   MIN_EXECUTION_CLIP_USD,
   MIN_MAX_SLIPPAGE_BPS,
 } from "./core/analytics.js";
-import { fetchB20Catalog, resolveToken, validateStockQuery } from "./core/coinbase.js";
+import { fetchB20Catalog, resolveToken, TokenNotFoundError, validateStockQuery } from "./core/coinbase.js";
+import { FIXTURE_TOKENS } from "./core/fixtures.js";
 import { fetchTokenPools } from "./core/gecko.js";
 import type { B20Token, StockInspectReport } from "./core/types.js";
 
-export const SERVICE_VERSION = "0.2.0";
+export const SERVICE_VERSION = "0.3.0";
+export { TokenNotFoundError };
+
+const SYNTHETIC_FIXTURE_ADDR = "0xb200000000000000000000dead00000000007419";
 
 export const PRICES = {
   stock_inspect: "0.01",
@@ -38,7 +42,7 @@ export const TOOL_DESCRIPTIONS: Record<PaidTool, string> = {
   stock_compare:
     "Compare 2 to 5 distinct Base B20 tokenized stocks side by side across liquidity depth, cross-pool spread, multiplier drift, and composite risk. Returns JSON with ranked candidates, recommendedRoute, noSafePick guard, highestRiskWarning, and SHA-256 comparisonDigest. Errors if fewer than 2 distinct valid stocks are provided.",
   multiplier_radar:
-    "Scan the Coinbase Base B20 catalog of roughly 100 tokenized stocks to detect corporate-action multiplier drift from reinvested dividends or stock splits. Returns JSON with summary counts, drift-ranked items, corporateActionClass, and topSupplyLeaders. Returns an empty items array when no token matches the filter.",
+    "Scan the full paginated Coinbase Base B20 catalog of over 470 tokenized stocks to detect corporate-action multiplier drift from reinvested dividends or stock splits. Returns JSON with summary counts, drift-ranked items, corporateActionClass, and topSupplyLeaders. Returns an empty items array when no token matches the filter.",
   stock_execution_plan:
     "Compute a read-only KKT optimal multi-pool Base DEX split and TWAP schedule for a B20 tokenized stock order. Returns JSON with executionRegime, pool allocations, Naive vs Split vs TWAP bps and USD savings, multiplierAdvisory, and SHA-256 planDigest. Errors on invalid query or out-of-range clip_usd or max_slippage_bps.",
 };
@@ -57,10 +61,21 @@ function syntheticTokenForAddress(address: string): B20Token {
     total_supply: 0,
     isin: "",
     multiplier: 1,
-    description: "Unlisted Base EVM contract inspected directly via GeckoTerminal DEX pools.",
+    description: "Unlisted Base EVM contract inspected directly via Base DEX pools.",
     first_mint_date: "",
     adgm_isin: "",
   };
+}
+
+function resolveOrSyntheticToken(cleanQuery: string, tokens: B20Token[], includeFixtures: boolean): B20Token {
+  const token = resolveToken(cleanQuery, tokens, includeFixtures);
+  if (token) return token;
+  if (/^0x[0-9a-fA-F]{40}$/.test(cleanQuery)) {
+    return syntheticTokenForAddress(cleanQuery);
+  }
+  throw new TokenNotFoundError(
+    `Base B20 token "${cleanQuery}" not found in catalog (${tokens.length} indexed; try NVDAc, GOOGLc, AAPLc, SNDKc, MSTRc, or a 0x Base contract address)`,
+  );
 }
 
 async function inspectOne(
@@ -71,17 +86,14 @@ async function inspectOne(
 ): Promise<StockInspectReport> {
   const cleanQuery = validateStockQuery(rawQuery);
   const catalog = catalogCache ?? (await fetchB20Catalog({ demo }, fetcher));
-  let token = resolveToken(cleanQuery, catalog.tokens);
+  const token = resolveOrSyntheticToken(cleanQuery, catalog.tokens, !demo);
 
-  if (!token) {
-    if (/^0x[0-9a-fA-F]{40}$/.test(cleanQuery)) {
-      token = syntheticTokenForAddress(cleanQuery);
-    } else {
-      throw new Error(`Base B20 token "${cleanQuery}" not found in catalog (try NVDAc, GOOGLc, MSTRc, AAPLc, or a 0x contract address)`);
-    }
-  }
-
-  const poolsRes = await fetchTokenPools(token.contract_address, { demo }, fetcher);
+  const useDemoPools = demo || token.contract_address.toLowerCase() === SYNTHETIC_FIXTURE_ADDR;
+  const poolsRes = await fetchTokenPools(
+    token.contract_address,
+    { demo: useDemoPools, symbol: token.symbol },
+    fetcher,
+  );
   const effectiveSource =
     demo
       ? "fixture_demo"
@@ -98,24 +110,28 @@ export async function runPaidTool(
   fetcher: typeof fetch = fetch,
 ): Promise<unknown> {
   const isSample = args.sample === true;
-  const demo = isSample || args.demo === true;
+  const explicitDemo = args.demo === true;
+  const demo = isSample || explicitDemo;
 
   if (tool === "stock_inspect") {
-    const rawQuery =
-      typeof args.query === "string" && args.query.trim()
-        ? args.query.trim()
-        : isSample
-          ? "GOOGLc"
-          : "";
+    const explicitQuery = typeof args.query === "string" && args.query.trim() ? args.query.trim() : "";
+    const rawQuery = explicitQuery || (isSample ? "GOOGLc" : "");
     if (!rawQuery) {
-      throw new Error("query is required (e.g. NVDAc, GOOGLc, MSTRc, or a Base 0x B20 contract address)");
+      throw new Error("query is required (e.g. NVDAc, GOOGLc, AAPLc, SNDKc, or a Base 0x B20 contract address)");
     }
     const clean = validateStockQuery(rawQuery);
-    if (isSample) {
-      const cat = await fetchB20Catalog({ demo: true }, fetcher);
-      const matched = resolveToken(clean, cat.tokens);
-      return inspectOne(matched ? matched.symbol : "GOOGLc", true, fetcher, cat);
+
+    if (isSample && !explicitDemo) {
+      const fixtureMatch = resolveToken(clean, FIXTURE_TOKENS, false);
+      if (fixtureMatch) {
+        const cat = await fetchB20Catalog({ demo: true }, fetcher);
+        return inspectOne(clean, true, fetcher, cat);
+      }
+      // Never silently substitute GOOGLc for non-fixture B20 tickers (e.g. SNDKc, TSLAc, SANc) or unknown symbols
+      const liveCat = await fetchB20Catalog({ demo: false }, fetcher);
+      return inspectOne(clean, false, fetcher, liveCat);
     }
+
     return inspectOne(clean, demo, fetcher);
   }
 
@@ -136,24 +152,25 @@ export async function runPaidTool(
       throw new Error("queries must contain at least 2 distinct Base B20 stocks");
     }
 
-    const catalog = await fetchB20Catalog({ demo }, fetcher);
+    const useDemo = explicitDemo
+      ? true
+      : isSample
+        ? validated.every((q) => resolveToken(q, FIXTURE_TOKENS, false) !== null)
+        : false;
+
+    const catalog = await fetchB20Catalog({ demo: useDemo }, fetcher);
     const reports: StockInspectReport[] = [];
     for (const q of validated) {
-      const target = isSample && !resolveToken(q, catalog.tokens) ? "GOOGLc" : q;
-      reports.push(await inspectOne(target, demo, fetcher, catalog));
+      reports.push(await inspectOne(q, useDemo, fetcher, catalog));
     }
     return compareStocks(reports);
   }
 
   if (tool === "stock_execution_plan") {
-    const rawQuery =
-      typeof args.query === "string" && args.query.trim()
-        ? args.query.trim()
-        : isSample
-          ? "GOOGLc"
-          : "";
+    const explicitQuery = typeof args.query === "string" && args.query.trim() ? args.query.trim() : "";
+    const rawQuery = explicitQuery || (isSample ? "GOOGLc" : "");
     if (!rawQuery) {
-      throw new Error("query is required (e.g. NVDAc, GOOGLc, MSTRc, or a Base 0x B20 contract address)");
+      throw new Error("query is required (e.g. NVDAc, GOOGLc, AAPLc, SNDKc, or a Base 0x B20 contract address)");
     }
     const clean = validateStockQuery(rawQuery);
 
@@ -187,31 +204,22 @@ export async function runPaidTool(
       maxSlippageBps = args.max_slippage_bps;
     }
 
-    if (isSample) {
-      const cat = await fetchB20Catalog({ demo: true }, fetcher);
-      const matched = resolveToken(clean, cat.tokens);
-      const targetToken = matched ?? resolveToken("GOOGLc", cat.tokens)!;
-      const poolsRes = await fetchTokenPools(targetToken.contract_address, { demo: true }, fetcher);
-      return buildExecutionPlan(targetToken, poolsRes.pools, cat.chain, "fixture_demo", {
-        clipUsd,
-        maxSlippageBps,
-      });
-    }
+    const useDemo = explicitDemo
+      ? true
+      : isSample
+        ? resolveToken(clean, FIXTURE_TOKENS, false) !== null
+        : false;
 
-    const catalog = await fetchB20Catalog({ demo }, fetcher);
-    let token = resolveToken(clean, catalog.tokens);
-    if (!token) {
-      if (/^0x[0-9a-fA-F]{40}$/.test(clean)) {
-        token = syntheticTokenForAddress(clean);
-      } else {
-        throw new Error(
-          `Base B20 token "${clean}" not found in catalog (try NVDAc, GOOGLc, MSTRc, AAPLc, or a 0x contract address)`,
-        );
-      }
-    }
-    const poolsRes = await fetchTokenPools(token.contract_address, { demo }, fetcher);
+    const catalog = await fetchB20Catalog({ demo: useDemo }, fetcher);
+    const token = resolveOrSyntheticToken(clean, catalog.tokens, !useDemo);
+    const useDemoPools = useDemo || token.contract_address.toLowerCase() === SYNTHETIC_FIXTURE_ADDR;
+    const poolsRes = await fetchTokenPools(
+      token.contract_address,
+      { demo: useDemoPools, symbol: token.symbol },
+      fetcher,
+    );
     const effectiveSource =
-      demo
+      useDemo
         ? "fixture_demo"
         : catalog.dataSource === "live" && poolsRes.dataSource === "live"
           ? "live"
@@ -309,9 +317,9 @@ export function buildServer(fetcher: typeof fetch = fetch): McpServer {
           .number()
           .int()
           .min(1)
-          .max(100)
+          .max(500)
           .optional()
-          .describe("Maximum number of catalog items to return from 1 to 100. Defaults to 25."),
+          .describe("Maximum number of catalog items to return from 1 to 500. Defaults to 25."),
         search: z
           .string()
           .max(64)

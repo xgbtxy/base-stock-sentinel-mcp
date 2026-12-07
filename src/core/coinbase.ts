@@ -3,10 +3,84 @@ import type { B20ChainConfig, B20Token, DataSourceMode } from "./types.js";
 
 export const COINBASE_B20_TOKENS_URL = "https://api.coinbase.com/v1/tokenized-stocks";
 export const COINBASE_B20_CHAINS_URL = "https://api.coinbase.com/v1/tokenized-stocks/chains";
+export const MAX_CATALOG_PAGES = 20;
 
 const CACHE_TTL_MS = 5 * 60 * 1000;
+const EDGE_CACHE_KEY = "https://cache.base-stock-sentinel.internal/coinbase-b20-catalog-v3";
 const FETCH_TIMEOUT_MS = 8_000;
-const USER_AGENT = "base-stock-sentinel-mcp/0.2.0 (+https://github.com/xgbtxy/base-stock-sentinel-mcp)";
+const USER_AGENT = "base-stock-sentinel-mcp/0.3.0 (+https://github.com/xgbtxy/base-stock-sentinel-mcp)";
+
+export class TokenNotFoundError extends Error {
+  readonly status = 404;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "TokenNotFoundError";
+  }
+}
+
+interface CfEdgeCache {
+  match(request: Request | string): Promise<Response | undefined>;
+  put(request: Request | string, response: Response): Promise<void>;
+}
+
+function getEdgeCache(): CfEdgeCache | null {
+  try {
+    const g = globalThis as unknown as { caches?: { default?: CfEdgeCache } };
+    const def = g.caches?.default;
+    if (def && typeof def.match === "function" && typeof def.put === "function") {
+      return def;
+    }
+  } catch {
+    // Non-Workers runtime
+  }
+  return null;
+}
+
+async function readEdgeCatalogCache(): Promise<CatalogCacheEntry | null> {
+  const edge = getEdgeCache();
+  if (!edge) return null;
+  try {
+    const hit = await edge.match(EDGE_CACHE_KEY);
+    if (!hit) return null;
+    const parsed = (await hit.json()) as Partial<CatalogCacheEntry>;
+    if (
+      typeof parsed?.fetchedAt === "number" &&
+      Date.now() - parsed.fetchedAt < CACHE_TTL_MS &&
+      Array.isArray(parsed.tokens) &&
+      parsed.tokens.length > 0 &&
+      parsed.chain
+    ) {
+      return {
+        fetchedAt: parsed.fetchedAt,
+        tokens: parsed.tokens,
+        chain: parsed.chain,
+      };
+    }
+  } catch {
+    // Ignore edge cache read failures
+  }
+  return null;
+}
+
+async function writeEdgeCatalogCache(entry: CatalogCacheEntry): Promise<void> {
+  const edge = getEdgeCache();
+  if (!edge) return;
+  try {
+    const ttlSec = Math.max(30, Math.floor(CACHE_TTL_MS / 1000));
+    await edge.put(
+      EDGE_CACHE_KEY,
+      new Response(JSON.stringify(entry), {
+        headers: {
+          "content-type": "application/json",
+          "cache-control": `public, max-age=${ttlSec}`,
+        },
+      }),
+    );
+  } catch {
+    // Ignore edge cache write failures
+  }
+}
 
 interface CatalogCacheEntry {
   fetchedAt: number;
@@ -94,6 +168,57 @@ export interface CatalogResult {
   dataSource: DataSourceMode;
 }
 
+async function fetchAllCoinbaseTokens(fetcher: typeof fetch): Promise<{ tokens: B20Token[]; complete: boolean }> {
+  const byContract = new Map<string, B20Token>();
+  const seenPageTokens = new Set<string>();
+  let pageToken: string | null = null;
+  let complete = true;
+
+  for (let page = 0; page < MAX_CATALOG_PAGES; page++) {
+    const url = pageToken
+      ? `${COINBASE_B20_TOKENS_URL}?page_token=${encodeURIComponent(pageToken)}`
+      : COINBASE_B20_TOKENS_URL;
+
+    let payload: unknown;
+    try {
+      payload = await fetchJsonWithTimeout(url, fetcher);
+    } catch (err) {
+      if (page === 0) throw err;
+      // Retry once on transient page 2+ errors before falling back to partial results
+      try {
+        payload = await fetchJsonWithTimeout(url, fetcher);
+      } catch {
+        complete = false;
+        break;
+      }
+    }
+
+    const obj = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : null;
+    const rawList = obj && Array.isArray(obj.tokens) ? (obj.tokens as Record<string, unknown>[]) : [];
+
+    for (const item of rawList) {
+      if (!item || typeof item !== "object") continue;
+      const tok = normalizeToken(item);
+      if (tok) {
+        byContract.set(tok.contract_address.toLowerCase(), tok);
+      }
+    }
+
+    const nextRaw = typeof obj?.next_page_token === "string" ? obj.next_page_token.trim() : "";
+    if (!nextRaw || seenPageTokens.has(nextRaw)) {
+      break;
+    }
+    seenPageTokens.add(nextRaw);
+    pageToken = nextRaw;
+
+    if (page === MAX_CATALOG_PAGES - 1) {
+      complete = false;
+    }
+  }
+
+  return { tokens: Array.from(byContract.values()), complete };
+}
+
 export async function fetchB20Catalog(
   options: { demo?: boolean; bypassCache?: boolean } = {},
   fetcher: typeof fetch = fetch,
@@ -107,6 +232,8 @@ export async function fetchB20Catalog(
   }
 
   const now = Date.now();
+  const useEdgeCache = !options.bypassCache && fetcher === fetch;
+
   if (!options.bypassCache && catalogCache && now - catalogCache.fetchedAt < CACHE_TTL_MS) {
     return {
       tokens: catalogCache.tokens.map((t) => ({ ...t })),
@@ -115,33 +242,49 @@ export async function fetchB20Catalog(
     };
   }
 
+  if (useEdgeCache) {
+    const edgeHit = await readEdgeCatalogCache();
+    if (edgeHit) {
+      catalogCache = edgeHit;
+      return {
+        tokens: edgeHit.tokens.map((t) => ({ ...t })),
+        chain: { ...edgeHit.chain },
+        dataSource: "live",
+      };
+    }
+  }
+
   try {
-    const [tokensRaw, chainsRaw] = await Promise.all([
-      fetchJsonWithTimeout(COINBASE_B20_TOKENS_URL, fetcher),
+    const [tokensRes, chainsRaw] = await Promise.all([
+      fetchAllCoinbaseTokens(fetcher),
       fetchJsonWithTimeout(COINBASE_B20_CHAINS_URL, fetcher).catch(() => null),
     ]);
 
-    const rawList =
-      tokensRaw && typeof tokensRaw === "object" && Array.isArray((tokensRaw as { tokens?: unknown }).tokens)
-        ? ((tokensRaw as { tokens: unknown[] }).tokens as Record<string, unknown>[])
-        : [];
-
-    const tokens = rawList
-      .map((item) => (item && typeof item === "object" ? normalizeToken(item) : null))
-      .filter((t): t is B20Token => t !== null);
-
-    if (tokens.length === 0) {
+    if (tokensRes.tokens.length === 0) {
       throw new Error("empty tokenized-stocks payload");
     }
 
     const chain = normalizeChain(chainsRaw);
-    catalogCache = { fetchedAt: now, tokens, chain };
+    if (tokensRes.complete) {
+      const entry: CatalogCacheEntry = { fetchedAt: now, tokens: tokensRes.tokens, chain };
+      catalogCache = entry;
+      if (useEdgeCache) {
+        await writeEdgeCatalogCache(entry);
+      }
+    }
     return {
-      tokens: tokens.map((t) => ({ ...t })),
+      tokens: tokensRes.tokens.map((t) => ({ ...t })),
       chain: { ...chain },
       dataSource: "live",
     };
   } catch {
+    if (catalogCache && catalogCache.tokens.length > 0) {
+      return {
+        tokens: catalogCache.tokens.map((t) => ({ ...t })),
+        chain: { ...catalogCache.chain },
+        dataSource: "live",
+      };
+    }
     return {
       tokens: FIXTURE_TOKENS.map((t) => ({ ...t })),
       chain: { ...BASE_CHAIN_FIXTURE },
@@ -174,28 +317,33 @@ export function validateStockQuery(raw: unknown): string {
   throw new Error("query must be a valid B20 ticker (e.g. NVDAc) or 42-char 0x Base contract address");
 }
 
-export function resolveToken(query: string, tokens: B20Token[]): B20Token | null {
+export function resolveToken(query: string, tokens: B20Token[], includeFixtures = true): B20Token | null {
   const clean = validateStockQuery(query);
   const lower = clean.toLowerCase();
 
   if (lower.startsWith("0x")) {
     const byAddr = tokens.find((t) => t.contract_address.toLowerCase() === lower);
     if (byAddr) return byAddr;
-    // Also check built-in fixtures in case a valid B20 contract is outside Coinbase's first page
-    const fromFixture = FIXTURE_TOKENS.find((t) => t.contract_address.toLowerCase() === lower);
-    return fromFixture ? { ...fromFixture } : null;
+    if (includeFixtures) {
+      const fromFixture = FIXTURE_TOKENS.find((t) => t.contract_address.toLowerCase() === lower);
+      return fromFixture ? { ...fromFixture } : null;
+    }
+    return null;
   }
 
   const byExact = tokens.find((t) => t.symbol.toLowerCase() === lower);
   if (byExact) return byExact;
 
-  // Allow querying base ticker without trailing "c" (e.g. "NVDA" -> "NVDAc", "GOOGL" -> "GOOGLc")
-  const withC = lower.endsWith("c") ? lower : `${lower}c`;
+  // Allow querying base ticker without trailing "c" (e.g. "NVDA" -> "NVDAc", "BAC" -> "BACc")
+  const withC = `${lower}c`;
   const byWithC = tokens.find((t) => t.symbol.toLowerCase() === withC);
   if (byWithC) return byWithC;
 
-  const fromFixture = FIXTURE_TOKENS.find(
-    (t) => t.symbol.toLowerCase() === lower || t.symbol.toLowerCase() === withC,
-  );
-  return fromFixture ? { ...fromFixture } : null;
+  if (includeFixtures) {
+    const fromFixture = FIXTURE_TOKENS.find(
+      (t) => t.symbol.toLowerCase() === lower || t.symbol.toLowerCase() === withC,
+    );
+    return fromFixture ? { ...fromFixture } : null;
+  }
+  return null;
 }

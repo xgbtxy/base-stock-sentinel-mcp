@@ -11,10 +11,18 @@ import {
 } from "../src/core/analytics";
 import {
   clearCoinbaseCache,
+  COINBASE_B20_CHAINS_URL,
+  COINBASE_B20_TOKENS_URL,
   fetchB20Catalog,
+  MAX_CATALOG_PAGES,
   resolveToken,
   validateStockQuery,
 } from "../src/core/coinbase";
+import {
+  DEXSCREENER_SEARCH_PREFIX,
+  DEXSCREENER_TOKENS_PREFIX,
+  fetchDexScreenerBasePools,
+} from "../src/core/dexscreener";
 import {
   BASE_CHAIN_FIXTURE,
   createFixtureFetch,
@@ -252,11 +260,240 @@ describe("core fetchers, caching, fallback & SSRF input validation", () => {
     await expect(fetchTokenPools("../other")).rejects.toThrow(/valid 42-character/i);
   });
 
-  it("verifies fixture pool keys match all 5 fixture tokens", () => {
+  it("verifies fixture pool keys match all 5 fixture tokens and real Base B20 contract addresses", () => {
+    const bySym = Object.fromEntries(FIXTURE_TOKENS.map((t) => [t.symbol, t]));
+    expect(bySym.AAPLc.contract_address).toBe("0xb200000000000000000000C2e324d24d7eEcd1fb");
+    expect(bySym.NVDAc.contract_address).toBe("0xb20000000000000000000078ee7ce2fE4908108C");
+    expect(bySym.GOOGLc.contract_address).toBe("0xb2000000000000000000002D0BA3164cc74f58B7");
+    expect(bySym.MSTRc.contract_address).toBe("0xb2000000000000000000004884b426556b92883d");
+
     for (const t of FIXTURE_TOKENS) {
       const pools: DexPool[] = FIXTURE_POOLS[t.contract_address.toLowerCase()];
       expect(pools.length, t.symbol).toBeGreaterThanOrEqual(1);
     }
+
+    // Also verifies base ticker ending in "c" (e.g. "BAC" -> "BACc") resolves cleanly
+    const extra = [
+      ...FIXTURE_TOKENS,
+      {
+        ...FIXTURE_TOKENS[0],
+        symbol: "BACc",
+        name: "Bank of America",
+        contract_address: "0xb20000000000000000000000000000000000bacc",
+      },
+    ];
+    expect(resolveToken("BAC", extra)?.symbol).toBe("BACc");
+  });
+
+  it("follows Coinbase next_page_token across multiple pages, deduplicates contracts, and enforces page cap", async () => {
+    const pageUrls: string[] = [];
+    const sndk = {
+      ...FIXTURE_TOKENS[0],
+      symbol: "SNDKc",
+      name: "Sandisk Corporation",
+      contract_address: "0xb200000000000000000000397293Cb8cda9a10c5",
+      multiplier: 8,
+    };
+    const tsla = {
+      ...FIXTURE_TOKENS[0],
+      symbol: "TSLAc",
+      name: "Tesla Inc.",
+      contract_address: "0xb2000000000000000000001e800a7f5189430cD0",
+      multiplier: 1,
+    };
+
+    const paginatedFetch = (async (input: string | URL | Request) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      pageUrls.push(u);
+      if (u === COINBASE_B20_CHAINS_URL) {
+        return Response.json({ chains: [BASE_CHAIN_FIXTURE] });
+      }
+      if (u === COINBASE_B20_TOKENS_URL) {
+        return Response.json({
+          tokens: FIXTURE_TOKENS.slice(0, 2),
+          next_page_token: "tok_page_2",
+        });
+      }
+      if (u === `${COINBASE_B20_TOKENS_URL}?page_token=tok_page_2`) {
+        // Include an intentional duplicate of FIXTURE_TOKENS[1] to verify deduplication
+        return Response.json({
+          tokens: [FIXTURE_TOKENS[1], FIXTURE_TOKENS[2], FIXTURE_TOKENS[3]],
+          next_page_token: "tok_page_3",
+        });
+      }
+      if (u === `${COINBASE_B20_TOKENS_URL}?page_token=tok_page_3`) {
+        return Response.json({
+          tokens: [sndk, tsla],
+          next_page_token: null,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const first = await fetchB20Catalog({}, paginatedFetch);
+    expect(first.dataSource).toBe("live");
+    expect(first.tokens.map((t) => t.symbol)).toEqual(["NVDAc", "GOOGLc", "MSTRc", "AAPLc", "SNDKc", "TSLAc"]);
+    expect(pageUrls.filter((u) => u.startsWith(COINBASE_B20_TOKENS_URL) && u !== COINBASE_B20_CHAINS_URL)).toHaveLength(3);
+
+    // Second call hits in-memory TTL cache without re-fetching 3 pages
+    const beforeCached = pageUrls.length;
+    const second = await fetchB20Catalog({}, paginatedFetch);
+    expect(second.tokens).toHaveLength(6);
+    expect(pageUrls.length).toBe(beforeCached);
+
+    // Safety cap & repeated-token loop guard: infinite distinct page tokens stop at MAX_CATALOG_PAGES
+    clearCoinbaseCache();
+    let pageCalls = 0;
+    const infiniteFetch = (async (input: string | URL | Request) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (u === COINBASE_B20_CHAINS_URL) return Response.json({ chains: [BASE_CHAIN_FIXTURE] });
+      pageCalls++;
+      const hex = pageCalls.toString(16).padStart(40, "0");
+      return Response.json({
+        tokens: [{ ...FIXTURE_TOKENS[0], symbol: `T${pageCalls}c`, contract_address: `0x${hex}` }],
+        next_page_token: `next_${pageCalls}`,
+      });
+    }) as unknown as typeof fetch;
+
+    const capped = await fetchB20Catalog({}, infiniteFetch);
+    expect(pageCalls).toBe(MAX_CATALOG_PAGES);
+    expect(capped.tokens).toHaveLength(MAX_CATALOG_PAGES);
+  });
+
+  it("falls back from GeckoTerminal HTTP 429 or empty pools to DexScreener Base API with strict chainId & contract filtering", async () => {
+    const aaplAddr = "0xb200000000000000000000C2e324d24d7eEcd1fb";
+    const aaplLower = aaplAddr.toLowerCase();
+    const seenUrls: string[] = [];
+
+    const gecko429ThenDexScreener = (async (input: string | URL | Request) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      seenUrls.push(u);
+      if (u.includes("api.geckoterminal.com")) {
+        return new Response("Too Many Requests", { status: 429 });
+      }
+      if (u === `${DEXSCREENER_TOKENS_PREFIX}${aaplLower}`) {
+        return Response.json({
+          pairs: [
+            // Non-Base chain must be filtered out
+            {
+              chainId: "ethereum",
+              dexId: "uniswap",
+              pairAddress: "0x1111111111111111111111111111111111111111",
+              baseToken: { address: aaplAddr, symbol: "AAPLc" },
+              quoteToken: { address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", symbol: "USDC" },
+              priceUsd: "999.00",
+              liquidity: { usd: 9_000_000 },
+              volume: { h24: 1_000_000 },
+            },
+            // Spoofed Base token with wrong contract address must be filtered out
+            {
+              chainId: "base",
+              dexId: "uniswap",
+              pairAddress: "0x2222222222222222222222222222222222222222",
+              baseToken: { address: "0xdead000000000000000000000000000000000000", symbol: "AAPLc" },
+              quoteToken: { address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", symbol: "USDC" },
+              priceUsd: "1.00",
+              liquidity: { usd: 5_000_000 },
+              volume: { h24: 500_000 },
+            },
+            // Valid Base Aerodrome Slipstream pool (base side)
+            {
+              chainId: "base",
+              dexId: "aero",
+              pairAddress: "0xF5FCB9CDAFcE67d50AfEf298F88E709d2B946BA6",
+              baseToken: { address: aaplAddr, symbol: "AAPLc" },
+              quoteToken: { address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", symbol: "USDC" },
+              priceUsd: "346.16",
+              priceNative: "346.16",
+              liquidity: { usd: 359_520.8 },
+              volume: { h24: 4_330_584.93 },
+              fdv: 2_213_557,
+              priceChange: { h24: 0.24 },
+              txns: { h24: { buys: 2378, sells: 2630 } },
+            },
+            // Valid Base Uniswap V3 pool where AAPLc sits on quote side (WETH/AAPLc: $2500 / 7.22 = ~$346.26)
+            {
+              chainId: "base",
+              dexId: "uniswap",
+              labels: ["v3"],
+              pairAddress: "0x3333333333333333333333333333333333333333",
+              baseToken: { address: "0x4200000000000000000000000000000000000006", symbol: "WETH" },
+              quoteToken: { address: aaplAddr, symbol: "AAPLc" },
+              priceUsd: "2500.00",
+              priceNative: "7.22",
+              liquidity: { usd: 92_000 },
+              volume: { h24: 120_000 },
+              txns: { h24: { buys: 40, sells: 60 } },
+            },
+          ],
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const res = await fetchTokenPools(aaplAddr, { symbol: "AAPLc" }, gecko429ThenDexScreener);
+    expect(res.dataSource).toBe("live");
+    expect(res.provider).toBe("dexscreener");
+    expect(res.pools).toHaveLength(2);
+    expect(res.pools[0].dex).toBe("aero-slipstream-base");
+    expect(res.pools[0].tokenPriceUsd).toBe(346.16);
+    expect(res.pools[0].reserveUsd).toBe(359_520.8);
+    expect(res.pools[0].volume24hUsd).toBe(4_330_584.93);
+    expect(res.pools[1].dex).toBe("uniswap-v3-base");
+    expect(res.pools[1].tokenPriceUsd).toBeCloseTo(2500 / 7.22, 4);
+    expect(res.pools[1].buys24h).toBe(60); // inverted from base sells when B20 token is quote side
+    expect(seenUrls.some((u) => u.includes("api.dexscreener.com/latest/dex/tokens/"))).toBe(true);
+
+    // GeckoTerminal empty [] + DexScreener /tokens empty -> falls back to DexScreener /search?q=SNDKc (strict address match)
+    clearGeckoCache();
+    const sndkAddr = "0xb200000000000000000000397293Cb8cda9a10c5";
+    const searchFallbackFetch = (async (input: string | URL | Request) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes("api.geckoterminal.com")) return Response.json({ data: [] });
+      if (u.startsWith(DEXSCREENER_TOKENS_PREFIX)) return Response.json({ pairs: [] });
+      if (u === `${DEXSCREENER_SEARCH_PREFIX}SNDKc`) {
+        return Response.json({
+          pairs: [
+            {
+              chainId: "base",
+              dexId: "aero",
+              pairAddress: "0x2836e062a3fe75943a7F4A552E2365b98E414E75",
+              baseToken: { address: sndkAddr, symbol: "SNDKc" },
+              quoteToken: { address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", symbol: "USDC" },
+              priceUsd: "815.73",
+              liquidity: { usd: 984_989.34 },
+              volume: { h24: 14_217_017.56 },
+            },
+            {
+              chainId: "base",
+              dexId: "aero",
+              pairAddress: "0x9999999999999999999999999999999999999999",
+              baseToken: { address: "0x000000000000000000000000000000000000beef", symbol: "SNDKc" },
+              quoteToken: { address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", symbol: "USDC" },
+              priceUsd: "1.23",
+              liquidity: { usd: 99_999_999 },
+            },
+          ],
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const searchRes = await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, searchFallbackFetch);
+    expect(searchRes.dataSource).toBe("live");
+    expect(searchRes.provider).toBe("dexscreener");
+    expect(searchRes.pools).toHaveLength(1);
+    expect(searchRes.pools[0].tokenPriceUsd).toBe(815.73);
+    expect(searchRes.pools[0].reserveUsd).toBe(984_989.34);
+
+    // Direct DexScreener invalid address guard + dual-outage fixture fallback
+    await expect(fetchDexScreenerBasePools("not-an-address")).rejects.toThrow(/valid 42-character/i);
+    clearGeckoCache();
+    const bothDown = (async () => new Response("rate limited", { status: 429 })) as unknown as typeof fetch;
+    const fb = await fetchTokenPools(aaplAddr, { symbol: "AAPLc" }, bothDown);
+    expect(fb.dataSource).toBe("fixture_fallback");
+    expect(fb.provider).toBe("fixture");
+    expect(fb.pools.length).toBeGreaterThanOrEqual(1);
   });
 });
 

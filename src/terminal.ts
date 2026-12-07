@@ -224,6 +224,7 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
     <button class="chip" data-ticker="GOOGLc">GOOGLc (drift)</button>
     <button class="chip" data-ticker="MSTRc">MSTRc</button>
     <button class="chip" data-ticker="AAPLc">AAPLc</button>
+    <button class="chip" data-ticker="SNDKc">SNDKc (8x)</button>
     <button class="chip trap" data-ticker="THINc">THINc (trap)</button>
     <button id="btnCatalogLive">Live Catalog Scan</button>
     <button id="btnRadar">Multiplier Drift Radar</button>
@@ -451,6 +452,10 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
       renderExecPlan(j);
     } catch (e) {
       $("execStatus").textContent = "Error: " + e.message;
+      $("execKpiGrid").innerHTML = "";
+      $("execCompareSvg").innerHTML = "<div class='status' style='color:#fca5a5;'>" + esc(e.message) + "</div>";
+      $("execAllocWrap").innerHTML = "";
+      $("execAdvisoryLine").textContent = "";
     }
   }
 
@@ -469,6 +474,11 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
       renderInspect(j);
     } catch (e) {
       $("inspectStatus").textContent = "Error: " + e.message;
+      $("kpiGrid").innerHTML = "";
+      $("riskTags").innerHTML = "<span class='tag' style='border-color:rgba(239,68,68,0.5);color:#fca5a5;'>LOOKUP_ERROR</span>";
+      $("slippageSvg").innerHTML = "<div class='status' style='color:#fca5a5;'>" + esc(e.message) + "</div>";
+      $("poolTableWrap").innerHTML = "";
+      $("digestLine").textContent = "";
     }
   }
 
@@ -478,7 +488,7 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
       const r = await fetch(demo ? "/api/catalog?demo=1" : "/api/catalog");
       const j = await r.json();
       $("catalogStatus").textContent = j.total + " tokens (" + j.adjustedCount + " drift · " + j.dataSource + ")";
-      const list = (j.tokens || []).slice(0, 12).map((t) => (
+      const list = (j.tokens || []).slice(0, 16).map((t) => (
         "<tr><td><a href='#' data-pick='" + esc(t.symbol) + "'>" + esc(t.symbol) + "</a></td><td>" + esc(t.name.slice(0, 22)) + "</td><td>" + Number(t.multiplier).toFixed(5) + "</td><td>" + (t.multiplierDriftBps > 0 ? "<span class='risk-MEDIUM'>" + t.multiplierDriftBps + " bps</span>" : "0") + "</td></tr>"
       )).join("");
       $("catalogWrap").innerHTML = "<table><thead><tr><th>Symbol</th><th>Name</th><th>Mult</th><th>Drift</th></tr></thead><tbody>" + list + "</tbody></table>";
@@ -493,14 +503,11 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
   async function runRadar() {
     $("catalogStatus").textContent = "Running Multiplier Radar...";
     try {
-      const r = await fetch("/api/multiplier-radar?sample=true", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ only_adjusted: true })
-      });
+      const r = await fetch("/api/catalog?only_adjusted=true");
       const j = await r.json();
-      $("catalogStatus").textContent = j.summary.adjustedCount + "/" + j.summary.totalCatalogTokens + " adjusted · max " + j.summary.maxDriftBps + " bps";
-      const rows = (j.items || []).map((t) => (
+      if (!r.ok || !Array.isArray(j.tokens)) throw new Error(j.error || "HTTP " + r.status);
+      $("catalogStatus").textContent = j.adjustedCount + "/" + j.total + " adjusted · max " + j.maxDriftBps + " bps (" + j.dataSource + ")";
+      const rows = (j.tokens || []).map((t) => (
         "<tr><td><a href='#' data-pick='" + esc(t.symbol) + "'>" + esc(t.symbol) + "</a></td><td>" + esc(t.corporateActionClass) + "</td><td>" + Number(t.multiplier).toFixed(6) + "</td><td class='risk-MEDIUM'>" + t.multiplierDriftBps + " bps</td></tr>"
       )).join("");
       $("catalogWrap").innerHTML = "<table><thead><tr><th>Symbol</th><th>Action</th><th>Multiplier</th><th>Drift</th></tr></thead><tbody>" + rows + "</tbody></table>";
