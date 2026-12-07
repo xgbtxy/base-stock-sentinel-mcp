@@ -4,6 +4,12 @@ Autonomous **Base B20 tokenized-stock due diligence**, **corporate-action multip
 
 > **Compliance & Scope Notice**: 100% read-only onchain analytics and liquidity routing signals. Holds **zero private keys**, executes **zero trades**, does not custody funds or offer US securities brokerage/solicitation. **Not investment advice.**
 
+## Live Terminal Screenshots & Demo Video
+- **Interactive Demo Video (32s MP4):** [base-stock-sentinel-demo.mp4](https://github.com/xgbtxy/base-stock-sentinel-mcp/releases/download/v0.2.0/base-stock-sentinel-demo.mp4)
+
+![Base B20 Stock Sentinel Terminal & Multiplier Drift](./docs/screenshots/multiplier-and-slippage.png)
+![KKT Multi-Pool Split & TWAP Execution Simulator](./docs/screenshots/twap-execution-plan.png)
+
 ## Why Base Stock Sentinel?
 
 Onchain tokenized equities on Base (**Coinbase B20 Tokenized Stocks**) introduce two structural pitfalls that break naive crypto research & routing agents:
