@@ -24,6 +24,14 @@ import {
   verifyPayment,
   type X402Env,
 } from "./x402.js";
+import {
+  BUILDER_CODE_EXTENSION_KEY,
+  buildBuilderCodeDiagnostics,
+  declareBuilderCodeExtension,
+  encodeSchema0DataSuffix,
+  encodeSchema2DataSuffix,
+  resolveBuilderCode,
+} from "./erc8021.js";
 
 export const API_ROUTES: Record<string, PaidTool> = {
   "/api/stock-inspect": "stock_inspect",
@@ -149,6 +157,8 @@ export function discoveryManifest(
     };
   }
 
+  const builder = resolveBuilderCode(env.BASE_BUILDER_CODE);
+
   return {
     x402Version: 2,
     service: "base-stock-sentinel-mcp",
@@ -160,6 +170,19 @@ export function discoveryManifest(
     mcpUrl: `${safeOrigin}/mcp`,
     facilitator: (env.FACILITATOR_URL || "https://x402.org/facilitator").replace(/\/$/, ""),
     freeDryRun: isFreeDryRun(env),
+    ...(builder.configured && builder.code
+      ? {
+          extensions: {
+            [BUILDER_CODE_EXTENSION_KEY]: declareBuilderCodeExtension(builder.code),
+          },
+          builderCode: {
+            standard: "ERC-8021" as const,
+            code: builder.code,
+            dataSuffixSchema0: encodeSchema0DataSuffix([builder.code]),
+            dataSuffixSchema2: encodeSchema2DataSuffix({ a: builder.code }),
+          },
+        }
+      : {}),
     resources,
     endpoints,
     tools: (Object.keys(PRICES) as PaidTool[]).map((name) => ({
@@ -403,11 +426,12 @@ async function gatePayment(
 ): Promise<{ blocked: Response } | { settle: (() => Promise<Record<string, unknown> | null>) | null }> {
   if (isFreeDryRun(env)) return { settle: null };
   const req = buildRequirements(env, PRICES[tool], request.url, `base-stock-sentinel-mcp tool ${tool}`);
+  const builderCode = resolveBuilderCode(env.BASE_BUILDER_CODE).code;
   if (!request.headers.get("PAYMENT-SIGNATURE") && !request.headers.get("X-PAYMENT")) {
-    return { blocked: paymentRequiredResponse(req) };
+    return { blocked: paymentRequiredResponse(req, "payment required", builderCode) };
   }
   const v = await verifyPayment(env, request.headers, req, fetcher);
-  if (!v.ok) return { blocked: paymentRequiredResponse(req, v.error) };
+  if (!v.ok) return { blocked: paymentRequiredResponse(req, v.error, builderCode) };
   return { settle: v.settle };
 }
 
@@ -502,6 +526,7 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
   }
 
   if (url.pathname === "/" || url.pathname === "/health") {
+    const hasBuilderCode = typeof env.BASE_BUILDER_CODE === "string" && env.BASE_BUILDER_CODE.trim().length > 0;
     return Response.json(
       {
         name: "base-stock-sentinel-mcp",
@@ -512,6 +537,7 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
         prices_usdc: PRICES,
         free_dry_run: isFreeDryRun(env),
         read_only: true,
+        ...(hasBuilderCode ? { builder_code: buildBuilderCodeDiagnostics(env.BASE_BUILDER_CODE) } : {}),
       },
       url.pathname === "/" ? { headers: { vary: "Accept" } } : undefined,
     );

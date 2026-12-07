@@ -8,5 +8,6 @@
     "NETWORK": "eip155:8453",
     "FACILITATOR_URL": "https://x402.org/facilitator",
     "FREE_DRY_RUN": "false"
+    // "BASE_BUILDER_CODE": "bc_your_code" // Optional ERC-8021 code (^[a-z0-9_]{1,32}$); set in prod via `npx wrangler secret put BASE_BUILDER_CODE`
   }
 }

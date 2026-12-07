@@ -1,0 +1,11 @@
+# Local Cloudflare Workers development overrides (`wrangler dev`).
+# Copy to `.dev.vars` (gitignored). Never commit real secrets or private keys.
+# Obtain your Base Builder Code (^[a-z0-9_]{1,32}$) at https://base.org/builders
+# (Base Dashboard -> Settings -> Project Settings -> Builder Code).
+# For production, run: npx wrangler secret put BASE_BUILDER_CODE
+PAY_TO=0x000000000000000000000000000000000000dEaD
+NETWORK=eip155:8453
+FACILITATOR_URL=https://x402.org/facilitator
+FREE_DRY_RUN=false
+CONTACT_EMAIL=xgbtxy@users.noreply.github.com
+# BASE_BUILDER_CODE=bc_your_code

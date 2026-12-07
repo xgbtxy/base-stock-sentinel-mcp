@@ -87,6 +87,11 @@ curl -i -sS -X POST "http://localhost:8787/api/stock-execution-plan" \
 - **Glama MCP Connector**: [io.github.xgbtxy/base-stock-sentinel-mcp](https://glama.ai/mcp/connectors/io.github.xgbtxy/base-stock-sentinel-mcp)
 - **Glama MCP Server**: [xgbtxy/base-stock-sentinel-mcp](https://glama.ai/mcp/servers/xgbtxy/base-stock-sentinel-mcp) [![Glama MCP Score](https://glama.ai/mcp/servers/xgbtxy/base-stock-sentinel-mcp/badges/score.svg)](https://glama.ai/mcp/servers/xgbtxy/base-stock-sentinel-mcp)
 - **Demo Walkthrough & Build-in-Public Script**: see [DEMO_SCRIPT.md](./DEMO_SCRIPT.md)
+- **Base Builder Grants Pack**: see [BASE_BUILDER_GRANT.md](./BASE_BUILDER_GRANT.md)
+
+### Base Builder Code (ERC-8021 / x402 `builder-code`)
+
+Supports optional Base on-chain transaction attribution per [ERC-8021](https://eip.tools/eip/8021) and the official x402 v2 [`builder-code` extension](https://github.com/x402-foundation/x402/blob/main/specs/extensions/builder_code.md). Set your code from [base.org/builders](https://base.org/builders) via `npx wrangler secret put BASE_BUILDER_CODE` (matches `^[a-z0-9_]{1,32}$`) to advertise `extensions["builder-code"]` in HTTP `402` (`PAYMENT-REQUIRED`) and `/.well-known/x402`, enforce resource-server `extension_echo_mismatch` checks, and expose ERC-8021 Schema 0 & Schema 2 (CBOR) `dataSuffix` telemetry on `/health`. When unset, all endpoints remain 100% backward compatible.
 
 ## License
 
