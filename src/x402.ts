@@ -94,8 +94,12 @@ export function readPaymentHeader(headers: Headers): unknown | null {
   }
 }
 
+export type SettleOutcome =
+  | { ok: true; receipt: Record<string, unknown> }
+  | { ok: false; error: string };
+
 export type VerifyResult =
-  | { ok: true; settle: () => Promise<Record<string, unknown> | null> }
+  | { ok: true; settle: () => Promise<SettleOutcome> }
   | { ok: false; error: string };
 
 export async function verifyPayment(
@@ -128,16 +132,42 @@ export async function verifyPayment(
 
   return {
     ok: true,
-    settle: async () => {
+    settle: async (): Promise<SettleOutcome> => {
       try {
         const r = await fetcher(`${base}/settle`, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body,
         });
-        return (await r.json()) as Record<string, unknown>;
-      } catch {
-        return null;
+        let j: Record<string, unknown> | null = null;
+        try {
+          const parsed: unknown = await r.json();
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            j = parsed as Record<string, unknown>;
+          }
+        } catch {
+          j = null;
+        }
+        if (!r.ok) {
+          const detail =
+            j && typeof (j.errorReason ?? j.error) === "string"
+              ? `: ${String(j.errorReason ?? j.error)}`
+              : "";
+          return { ok: false, error: `settlement failed (HTTP ${r.status}${detail})` };
+        }
+        if (!j || (j.success !== true && j.settled !== true)) {
+          const reason =
+            j && typeof (j.errorReason ?? j.error) === "string"
+              ? String(j.errorReason ?? j.error)
+              : "settlement not confirmed";
+          return { ok: false, error: reason };
+        }
+        return { ok: true, receipt: j };
+      } catch (e) {
+        return {
+          ok: false,
+          error: `facilitator /settle unreachable${e instanceof Error ? `: ${e.message}` : ""}`,
+        };
       }
     },
   };

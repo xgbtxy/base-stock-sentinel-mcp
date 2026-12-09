@@ -4,7 +4,7 @@ import type { DataSourceMode, DexPool } from "./types.js";
 
 const GECKO_BASE_POOLS_PREFIX = "https://api.geckoterminal.com/api/v2/networks/base/tokens/";
 const POOL_CACHE_TTL_MS = 60 * 1000;
-const POOL_EDGE_CACHE_PREFIX = "https://cache.base-stock-sentinel.internal/base-dex-pools-v3/";
+const POOL_EDGE_CACHE_PREFIX = "https://cache.base-stock-sentinel.internal/pools/v2/base/";
 const FETCH_TIMEOUT_MS = 8_000;
 const USER_AGENT = "base-stock-sentinel-mcp/0.3.0 (+https://github.com/xgbtxy/base-stock-sentinel-mcp)";
 
@@ -34,6 +34,28 @@ function getEdgeCache(): CfEdgeCache | null {
   return null;
 }
 
+function isValidCachedPoolItem(item: unknown): item is DexPool {
+  if (!item || typeof item !== "object") return false;
+  const p = item as Record<string, unknown>;
+  return (
+    typeof p.address === "string" &&
+    p.address.length > 0 &&
+    typeof p.name === "string" &&
+    p.name.length > 0 &&
+    typeof p.dex === "string" &&
+    p.dex.length > 0 &&
+    typeof p.tokenPriceUsd === "number" &&
+    Number.isFinite(p.tokenPriceUsd) &&
+    p.tokenPriceUsd >= 0 &&
+    typeof p.reserveUsd === "number" &&
+    Number.isFinite(p.reserveUsd) &&
+    p.reserveUsd >= 0 &&
+    typeof p.volume24hUsd === "number" &&
+    Number.isFinite(p.volume24hUsd) &&
+    p.volume24hUsd >= 0
+  );
+}
+
 async function readEdgePoolCache(addrLower: string): Promise<PoolCacheEntry | null> {
   const edge = getEdgeCache();
   if (!edge) return null;
@@ -45,6 +67,8 @@ async function readEdgePoolCache(addrLower: string): Promise<PoolCacheEntry | nu
       typeof parsed?.fetchedAt === "number" &&
       Date.now() - parsed.fetchedAt < POOL_CACHE_TTL_MS &&
       Array.isArray(parsed.pools) &&
+      parsed.pools.length > 0 &&
+      parsed.pools.every(isValidCachedPoolItem) &&
       (parsed.provider === "geckoterminal" || parsed.provider === "dexscreener")
     ) {
       return {

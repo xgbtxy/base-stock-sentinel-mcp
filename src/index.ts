@@ -19,6 +19,8 @@ import {
   isValidAddress,
   paymentRequiredResponse,
   PLACEHOLDER_PAY_TO,
+  type PaymentRequirements,
+  type SettleOutcome,
   USDC_BASE,
   usdToAtomic,
   verifyPayment,
@@ -418,13 +420,19 @@ export function openApiSpec(origin: string, env: Env) {
   };
 }
 
+interface PendingSettlement {
+  run: () => Promise<SettleOutcome>;
+  req: PaymentRequirements;
+  builderCode?: string;
+}
+
 async function gatePayment(
   request: Request,
   env: Env,
   tool: PaidTool,
   fetcher: typeof fetch,
-): Promise<{ blocked: Response } | { settle: (() => Promise<Record<string, unknown> | null>) | null }> {
-  if (isFreeDryRun(env)) return { settle: null };
+): Promise<{ blocked: Response } | { settlement: PendingSettlement | null }> {
+  if (isFreeDryRun(env)) return { settlement: null };
   const req = buildRequirements(env, PRICES[tool], request.url, `base-stock-sentinel-mcp tool ${tool}`);
   const builderCode = resolveBuilderCode(env.BASE_BUILDER_CODE).code;
   if (!request.headers.get("PAYMENT-SIGNATURE") && !request.headers.get("X-PAYMENT")) {
@@ -432,18 +440,20 @@ async function gatePayment(
   }
   const v = await verifyPayment(env, request.headers, req, fetcher);
   if (!v.ok) return { blocked: paymentRequiredResponse(req, v.error, builderCode) };
-  return { settle: v.settle };
+  return { settlement: { run: v.settle, req, builderCode } };
 }
 
 async function attachSettlement(
   res: Response,
-  settle: (() => Promise<Record<string, unknown> | null>) | null,
+  settlement: PendingSettlement | null,
 ): Promise<Response> {
-  if (!settle) return res;
-  const r = await settle();
-  if (!r) return res;
+  if (!settlement) return res;
+  const settled = await settlement.run();
+  if (!settled.ok) {
+    return paymentRequiredResponse(settlement.req, settled.error, settlement.builderCode);
+  }
   const h = new Headers(res.headers);
-  h.set("PAYMENT-RESPONSE", btoa(JSON.stringify(r)));
+  h.set("PAYMENT-RESPONSE", btoa(JSON.stringify(settled.receipt)));
   return new Response(res.body, { status: res.status, headers: h });
 }
 
@@ -578,11 +588,11 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
       return new Response("method not allowed", { status: 405, headers: { allow: "POST, OPTIONS" } });
     }
     const sampleQuery = url.searchParams.get("sample") === "true";
-    let settle: (() => Promise<Record<string, unknown> | null>) | null = null;
+    let settlement: PendingSettlement | null = null;
     if (!sampleQuery) {
       const gate = await gatePayment(request, env, apiTool, fetcher);
       if ("blocked" in gate) return gate.blocked;
-      settle = gate.settle;
+      settlement = gate.settlement;
     }
 
     let body: Record<string, unknown> = {};
@@ -606,7 +616,10 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
       const status = err instanceof TokenNotFoundError ? 404 : 400;
       return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status });
     }
-    return attachSettlement(Response.json(out), settle);
+    if (out && typeof out === "object" && "error" in out && (out as { error?: unknown }).error) {
+      return Response.json(out, { status: 400 });
+    }
+    return attachSettlement(Response.json(out), settlement);
   }
 
   if (url.pathname !== "/mcp") return new Response("not found", { status: 404 });
@@ -624,7 +637,7 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
     );
   }
 
-  let settle: (() => Promise<Record<string, unknown> | null>) | null = null;
+  let settlement: PendingSettlement | null = null;
   const tool = paidToolOf(parsed);
   if (tool) {
     const gate = await gatePayment(request, env, tool, fetcher);
@@ -639,7 +652,7 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
         { status: 400 },
       );
     }
-    settle = gate.settle;
+    settlement = gate.settlement;
   }
 
   const server = buildServer(fetcher);
@@ -649,10 +662,10 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
   });
   await server.connect(transport);
   const res = await transport.handleRequest(request);
-  if (settle && !(await shouldSettleMcpResponse(res))) {
+  if (settlement && !(await shouldSettleMcpResponse(res))) {
     return res;
   }
-  return attachSettlement(res, settle);
+  return attachSettlement(res, settlement);
 }
 
 export default {

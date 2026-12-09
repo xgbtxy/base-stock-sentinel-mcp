@@ -1,5 +1,7 @@
 # Base Stock Sentinel MCP (`base-stock-sentinel-mcp` · `v0.3.0`)
 
+[![xgbtxy/base-stock-sentinel-mcp MCP server](https://glama.ai/mcp/servers/xgbtxy/base-stock-sentinel-mcp/badges/score.svg)](https://glama.ai/mcp/servers/xgbtxy/base-stock-sentinel-mcp)
+
 Autonomous **Base B20 tokenized-stock due diligence**, **corporate-action multiplier drift radar**, and **KKT optimal multi-pool DEX execution split & TWAP planner** — built for AI agents over **Streamable HTTP MCP** and **x402 v2 Base-USDC** micropayments on Cloudflare Workers.
 
 > **Compliance & Scope Notice**: 100% read-only onchain analytics and liquidity routing signals. Holds **zero private keys**, executes **zero trades**, does not custody funds or offer US securities brokerage/solicitation. **Not investment advice.**

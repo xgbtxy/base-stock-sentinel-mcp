@@ -598,6 +598,8 @@ describe("Base Stock Sentinel HTTP, x402 v2, OpenAPI, MCP & Terminal", () => {
     expect(scriptMatch).toBeTruthy();
     expect(scriptMatch![1]).toContain('.replace(/\'/g, "&#39;")');
     expect(scriptMatch![1]).toContain('"N/A (No Liquidity)"');
+    expect(scriptMatch![1]).toContain("if (comparePanelLoaded)");
+    expect(scriptMatch![1]).toContain('"/api/catalog?demo=1&only_adjusted=true"');
     expect(() => new Function(scriptMatch![1])).not.toThrow();
 
     const escLine = scriptMatch![1].match(/const esc = [^\n]+/)?.[0];
@@ -937,5 +939,46 @@ describe("Base Stock Sentinel HTTP, x402 v2, OpenAPI, MCP & Terminal", () => {
     );
     expect(trapInLiveMode.status).toBe(200);
     expect(((await trapInLiveMode.json()) as { risk: { level: string } }).risk.level).toBe("CRITICAL");
+  });
+
+  it("enforces fail-closed settlement on REST and MCP when facilitator /settle returns error or success=false", async () => {
+    const upstream = createFixtureFetch();
+    const failSettleJson = (async (input: string | URL | Request, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.endsWith("/verify")) return Response.json({ isValid: true });
+      if (u.endsWith("/settle")) return Response.json({ success: false, errorReason: "insufficient_balance" });
+      return upstream(input, init);
+    }) as unknown as typeof fetch;
+
+    const restFail = await handle(
+      new Request("https://b20.test/api/stock-inspect", {
+        method: "POST",
+        headers: { "content-type": "application/json", "PAYMENT-SIGNATURE": payHeader },
+        body: JSON.stringify({ query: "NVDAc", demo: true }),
+      }),
+      ENV,
+      failSettleJson,
+    );
+    expect(restFail.status).toBe(402);
+    expect(restFail.headers.get("PAYMENT-RESPONSE")).toBeNull();
+    expect(restFail.headers.get("PAYMENT-REQUIRED")).toBeTruthy();
+    expect(((await restFail.json()) as { error: string }).error).toBe("insufficient_balance");
+
+    const failSettleHttp = (async (input: string | URL | Request, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.endsWith("/verify")) return Response.json({ isValid: true });
+      if (u.endsWith("/settle")) return new Response("bad gateway", { status: 502 });
+      return upstream(input, init);
+    }) as unknown as typeof fetch;
+
+    const mcpFail = await handle(
+      postMcp(callTool("stock_inspect", { query: "NVDAc", demo: true }), { "PAYMENT-SIGNATURE": payHeader }),
+      ENV,
+      failSettleHttp,
+    );
+    expect(mcpFail.status).toBe(402);
+    expect(mcpFail.headers.get("PAYMENT-RESPONSE")).toBeNull();
+    expect(mcpFail.headers.get("PAYMENT-REQUIRED")).toBeTruthy();
+    expect(((await mcpFail.json()) as { error: string }).error).toContain("HTTP 502");
   });
 });

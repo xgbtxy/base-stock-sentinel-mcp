@@ -52,19 +52,29 @@ export const STANDARD_SETTLEMENT_QUOTES = new Set([
 ]);
 
 export function extractCounterpartySymbol(poolName: string, tokenSymbol: string): string {
+  if (typeof poolName !== "string" || typeof tokenSymbol !== "string") return "";
   const parts = poolName.split("/");
   if (parts.length < 2) return "";
   const left = (parts[0]?.trim().split(/\s+/)[0] ?? "").trim();
   const right = (parts[1]?.trim().split(/\s+/)[0] ?? "").trim();
+  if (!left || !right) return "";
   const symLower = tokenSymbol.trim().toLowerCase();
+  if (!symLower) return "";
   if (left.toLowerCase() === symLower) return right;
   if (right.toLowerCase() === symLower) return left;
-  return right;
+  // For synthetic unlisted 0x contract queries (symbol "B20_XXXX"), allow matching if exactly one side is a known settlement quote
+  if (symLower.startsWith("b20_")) {
+    if (STANDARD_SETTLEMENT_QUOTES.has(right.toUpperCase())) return right;
+    if (STANDARD_SETTLEMENT_QUOTES.has(left.toUpperCase())) return left;
+  }
+  return "";
 }
 
+/** Fail-closed check: unrecognized or missing counterparty symbols are NEVER treated as standard settlement pools. */
 export function isStandardSettlementPool(pool: DexPool, tokenSymbol: string): boolean {
+  if (!pool || typeof pool.name !== "string") return false;
   const counterparty = extractCounterpartySymbol(pool.name, tokenSymbol);
-  if (!counterparty) return true;
+  if (!counterparty) return false;
   return STANDARD_SETTLEMENT_QUOTES.has(counterparty.toUpperCase());
 }
 
@@ -77,27 +87,41 @@ export function isDormantGhostPool(pool: DexPool): boolean {
 }
 
 /**
- * Selects clean settlement-grade Base DEX pools, quarantining exotic/meme counterparty hooks
- * (e.g. MEAT/METAc, DGUY/AMZNc) and dormant zero-volume ghost-TVL hooks whenever active
- * standard-quote (USDC/WETH/cbBTC/etc.) pools exist.
+ * Unified fail-closed settlement pool filter used identically across `stock_inspect` and `stock_execution_plan`:
+ * - Excludes sub-$500 TVL dust pools (`filteredDustCount`),
+ * - Excludes non-standard/unrecognized counterparty hooks (e.g. MEAT/METAc, DGUY/AMZNc, malformed names)
+ *   and dormant zero-volume ghost-TVL hooks (`>= $5,000` TVL with `< $10` 24h volume) (`filteredExoticOrGhostCount`).
+ * - Never fails open to exotic or dormant ghost pools when no clean active settlement pool exists.
  */
 export function selectCleanSettlementPools(
   rawPools: DexPool[],
   tokenSymbol: string,
-): { cleanPools: DexPool[]; quarantinedCount: number } {
-  const valid = rawPools.filter((p) => p && typeof p.name === "string");
-  if (valid.length === 0) return { cleanPools: [], quarantinedCount: 0 };
-
-  const stdPools = valid.filter((p) => isStandardSettlementPool(p, tokenSymbol));
-  const activeStdPools = stdPools.filter((p) => !isDormantGhostPool(p));
-
-  if (activeStdPools.length > 0) {
-    return { cleanPools: activeStdPools, quarantinedCount: valid.length - activeStdPools.length };
+): {
+  cleanPools: DexPool[];
+  filteredDustCount: number;
+  filteredExoticOrGhostCount: number;
+  quarantinedCount: number;
+} {
+  const observedCount = rawPools.length;
+  if (observedCount === 0) {
+    return { cleanPools: [], filteredDustCount: 0, filteredExoticOrGhostCount: 0, quarantinedCount: 0 };
   }
-  if (stdPools.length > 0) {
-    return { cleanPools: stdPools, quarantinedCount: valid.length - stdPools.length };
-  }
-  return { cleanPools: valid, quarantinedCount: 0 };
+
+  const aboveDust = rawPools.filter(
+    (p) => p && typeof p.name === "string" && Number.isFinite(p.reserveUsd) && p.reserveUsd >= MIN_ROUTABLE_POOL_USD,
+  );
+  const filteredDustCount = observedCount - aboveDust.length;
+  const cleanPools = aboveDust.filter(
+    (p) => isStandardSettlementPool(p, tokenSymbol) && !isDormantGhostPool(p),
+  );
+  const filteredExoticOrGhostCount = aboveDust.length - cleanPools.length;
+
+  return {
+    cleanPools,
+    filteredDustCount,
+    filteredExoticOrGhostCount,
+    quarantinedCount: observedCount - cleanPools.length,
+  };
 }
 
 function round(n: number, digits = 2): number {
@@ -235,7 +259,11 @@ export async function analyzeStock(
   if (pools.length === 0 || totalLiquidityUsd === 0) {
     score += 55;
     tags.push("THIN_LIQUIDITY");
-    reasons.push("No active Base DEX liquidity pools detected for this B20 contract.");
+    reasons.push(
+      quarantinedCount > 0
+        ? `No routable Base DEX settlement pools (>= $${MIN_ROUTABLE_POOL_USD} TVL, verified quote asset, active volume); quarantined ${quarantinedCount} dust, exotic, or dormant-ghost pool(s).`
+        : "No active Base DEX liquidity pools detected for this B20 contract.",
+    );
   } else if (totalLiquidityUsd < 25_000) {
     score += 42;
     tags.push("THIN_LIQUIDITY");
@@ -612,25 +640,23 @@ export async function buildExecutionPlan(
   }
 
   const observedPoolCount = rawPools.length;
-  const aboveDustPools = rawPools.filter(
-    (p) => p && Number.isFinite(p.reserveUsd) && p.reserveUsd >= MIN_ROUTABLE_POOL_USD,
-  );
-  const filteredDustPoolCount = observedPoolCount - aboveDustPools.length;
+  const {
+    cleanPools: filteredCleanPools,
+    filteredDustCount: filteredDustPoolCount,
+    filteredExoticOrGhostCount: filteredExoticOrGhostPoolCount,
+  } = selectCleanSettlementPools(rawPools, token.symbol);
 
-  const stdAboveDust = aboveDustPools.filter((p) => isStandardSettlementPool(p, token.symbol));
-  const activeStdAboveDust = stdAboveDust.filter((p) => !isDormantGhostPool(p));
-  const cleanAboveDust = activeStdAboveDust.length > 0 ? activeStdAboveDust : stdAboveDust;
-
-  const eligiblePools = [...cleanAboveDust].sort(
+  const eligiblePools = [...filteredCleanPools].sort(
     (a, b) => b.reserveUsd - a.reserveUsd || a.address.toLowerCase().localeCompare(b.address.toLowerCase()),
   );
 
   const eligiblePoolCount = eligiblePools.length;
-  const filteredExoticOrGhostPoolCount = aboveDustPools.length - eligiblePoolCount;
 
-  // Liquidity-weighted reference price across eligible pools (fallback to clean settlement or rawPools if all filtered)
-  const fallbackClean = selectCleanSettlementPools(rawPools, token.symbol).cleanPools;
-  const priceSourcePools = (eligiblePools.length > 0 ? eligiblePools : fallbackClean.length > 0 ? fallbackClean : rawPools).filter(
+  // Liquidity-weighted reference price across eligible pools (for NO_LIQUIDITY advisory, only use standard non-ghost quotes if present)
+  const stdNonGhostRaw = rawPools.filter(
+    (p) => p && isStandardSettlementPool(p, token.symbol) && !isDormantGhostPool(p),
+  );
+  const priceSourcePools = (eligiblePools.length > 0 ? eligiblePools : stdNonGhostRaw).filter(
     (p) => p && Number.isFinite(p.tokenPriceUsd) && p.tokenPriceUsd > 0,
   );
   const weightedPriceSum = priceSourcePools.reduce((s, p) => s + p.tokenPriceUsd * safeReserveWeight(p.reserveUsd), 0);

@@ -789,5 +789,98 @@ describe("stock_execution_plan: KKT optimal multi-pool split, TWAP tranching & b
     expect(exoticOnlyPlan.executable).toBe(false);
     expect(exoticOnlyPlan.executionRegime).toBe("NO_LIQUIDITY");
     expect(exoticOnlyPlan.liquidityFilter.filteredExoticOrGhostPoolCount).toBe(1);
+
+    // Fail-closed on malformed/unparseable pool names (never treat unrecognized names as standard settlement pools)
+    const malformedPool: DexPool = { ...realAeroUsdc, name: "UNPARSEABLE_POOL_WITHOUT_SLASH" };
+    const mismatchedTickerPool: DexPool = { ...realAeroUsdc, name: "OTHER / USDC" };
+    expect(extractCounterpartySymbol("UNPARSEABLE_POOL_WITHOUT_SLASH", "METAc")).toBe("");
+    expect(isStandardSettlementPool(malformedPool, "METAc")).toBe(false);
+    expect(isStandardSettlementPool(mismatchedTickerPool, "METAc")).toBe(false);
+
+    // Fail-closed when ALL standard pools are dormant ghost hooks: neither inspect nor execution plan treats them as routable
+    const ghostOnlyInspect = await analyzeStock(meta, [dormantGhostUsdc], BASE_CHAIN_FIXTURE, "live");
+    expect(ghostOnlyInspect.liquidity.poolCount).toBe(0);
+    expect(ghostOnlyInspect.liquidity.quarantinedPoolCount).toBe(1);
+    expect(ghostOnlyInspect.slippage.maxSafeTradeUsd).toBe(0);
+    expect(ghostOnlyInspect.risk.reasons[0]).toContain("quarantined 1");
+
+    const ghostOnlyPlan = await buildExecutionPlan(meta, [dormantGhostUsdc], BASE_CHAIN_FIXTURE, "live");
+    expect(ghostOnlyPlan.executable).toBe(false);
+    expect(ghostOnlyPlan.executionRegime).toBe("NO_LIQUIDITY");
+    expect(ghostOnlyPlan.liquidityFilter.filteredExoticOrGhostPoolCount).toBe(1);
+  });
+
+  it("validates versioned v2/base Cloudflare Edge pool cache entries and rejects corrupted cache items", async () => {
+    const store = new Map<string, Response>();
+    const prevCaches = (globalThis as unknown as { caches?: unknown }).caches;
+    (globalThis as unknown as { caches: unknown }).caches = {
+      default: {
+        match: async (k: string) => store.get(k)?.clone(),
+        put: async (k: string, r: Response) => {
+          store.set(k, r.clone());
+        },
+      },
+    };
+    const aaplAddr = "0xb200000000000000000000c2e324d24d7eecd1fb";
+    const edgeKey = `https://cache.base-stock-sentinel.internal/pools/v2/base/${aaplAddr}`;
+    try {
+      // Seed corrupted pool item (reserveUsd: "bad-string") -> must be rejected by validator
+      store.set(
+        edgeKey,
+        new Response(
+          JSON.stringify({
+            fetchedAt: Date.now(),
+            provider: "geckoterminal",
+            pools: [{ address: "0x1", name: "AAPLc / USDC", dex: "aero", tokenPriceUsd: 340, reserveUsd: "bad", volume24hUsd: 100 }],
+          }),
+          { headers: { "content-type": "application/json" } },
+        ),
+      );
+      clearGeckoCache();
+      // Pass custom fetcher -> verify valid edge entry round-trip via default fetch mock
+      const prevFetch = globalThis.fetch;
+      let upstreamCount = 0;
+      globalThis.fetch = (async () => {
+        upstreamCount++;
+        return Response.json({
+          data: [
+            {
+              id: "base_0xaapl",
+              type: "pool",
+              attributes: {
+                address: "0xf5fcb9cdafce67d50afef298f88e709d2b946ba6",
+                name: "AAPLc / USDC",
+                base_token_price_usd: "346.16",
+                reserve_in_usd: "359520.8",
+                volume_usd: { h24: "4330584.93" },
+                fdv_usd: "2213557",
+                price_change_percentage: { h24: "0.24" },
+                transactions: { h24: { buys: 100, sells: 90, unique_traders: 80 } },
+              },
+              relationships: {
+                base_token: { data: { id: `base_${aaplAddr}`, type: "token" } },
+                dex: { data: { id: "aero-slipstream-base", type: "dex" } },
+              },
+            },
+          ],
+        });
+      }) as typeof fetch;
+      try {
+        const res1 = await fetchTokenPools(aaplAddr, { symbol: "AAPLc" }, globalThis.fetch);
+        expect(upstreamCount).toBe(1); // Corrupted edge entry ignored -> fetched upstream and overwrote edge cache
+        expect(res1.pools).toHaveLength(1);
+        expect(store.has(edgeKey)).toBe(true);
+
+        clearGeckoCache(); // Clear in-memory Map so second call reads validated v2/base edge cache
+        const res2 = await fetchTokenPools(aaplAddr, { symbol: "AAPLc" }, globalThis.fetch);
+        expect(upstreamCount).toBe(1); // 0 additional upstream calls
+        expect(res2.pools[0].tokenPriceUsd).toBe(346.16);
+      } finally {
+        globalThis.fetch = prevFetch;
+      }
+    } finally {
+      if (prevCaches === undefined) delete (globalThis as unknown as { caches?: unknown }).caches;
+      else (globalThis as unknown as { caches: unknown }).caches = prevCaches;
+    }
   });
 });

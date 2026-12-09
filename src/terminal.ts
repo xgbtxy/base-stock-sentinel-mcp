@@ -497,8 +497,12 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
     }
   }
 
+  let catalogPanelView = "radar";
+  let comparePanelLoaded = false;
+
   async function loadCatalog(demo) {
-    $("catalogStatus").textContent = demo ? "Loading demo..." : "Scanning live Coinbase B20...";
+    catalogPanelView = "catalog";
+    $("catalogStatus").textContent = demo ? "Loading fixture catalog..." : "Scanning live Coinbase B20...";
     try {
       const r = await fetch(demo ? "/api/catalog?demo=1" : "/api/catalog");
       const j = await r.json();
@@ -516,9 +520,11 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
   }
 
   async function runRadar() {
-    $("catalogStatus").textContent = "Running Multiplier Radar...";
+    catalogPanelView = "radar";
+    const demo = !isLiveMode();
+    $("catalogStatus").textContent = demo ? "Running Fixture Multiplier Radar..." : "Running Live Multiplier Radar...";
     try {
-      const r = await fetch("/api/catalog?only_adjusted=true");
+      const r = await fetch(demo ? "/api/catalog?demo=1&only_adjusted=true" : "/api/catalog?only_adjusted=true");
       const j = await r.json();
       if (!r.ok || !Array.isArray(j.tokens)) throw new Error(j.error || "HTTP " + r.status);
       $("catalogStatus").textContent = j.adjustedCount + "/" + j.total + " adjusted · max " + j.maxDriftBps + " bps (" + j.dataSource + ")";
@@ -535,6 +541,7 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
   }
 
   async function runCompare() {
+    comparePanelLoaded = true;
     const live = isLiveMode();
     const cohort = live ? ["NVDAc", "GOOGLc", "METAc", "SNDKc"] : ["NVDAc", "GOOGLc", "MSTRc", "THINc"];
     $("compareStatus").textContent = "Comparing " + cohort.join(", ") + " (" + (live ? "live" : "fixture") + ")...";
@@ -586,7 +593,17 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
   $("btnRadar").addEventListener("click", () => runRadar());
   $("btnCompare").addEventListener("click", () => runCompare());
   $("btn402").addEventListener("click", () => inspect402());
-  $("liveModeToggle").addEventListener("change", () => inspectTicker($("tickerInput").value.trim() || "GOOGLc"));
+  $("liveModeToggle").addEventListener("change", () => {
+    inspectTicker($("tickerInput").value.trim() || "GOOGLc");
+    if (catalogPanelView === "catalog") {
+      loadCatalog(!isLiveMode());
+    } else {
+      runRadar();
+    }
+    if (comparePanelLoaded) {
+      runCompare();
+    }
+  });
   $("btnCopyClaude").addEventListener("click", () => copyText(CLAUDE_CFG));
   $("btnCopyCursor").addEventListener("click", () => copyText(CURSOR_CFG));
   $("btnCopyCurl").addEventListener("click", () => copyText(CURL_402));
