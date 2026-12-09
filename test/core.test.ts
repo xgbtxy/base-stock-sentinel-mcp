@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ANALYTICS_SCHEMA_VERSION,
   analyzeStock,
@@ -34,6 +34,7 @@ import {
   getFixturePools,
 } from "../src/core/fixtures";
 import { clearGeckoCache, fetchTokenPools } from "../src/core/gecko";
+import { fetchJsonWithRetry } from "../src/core/httpRetry";
 import type { DexPool } from "../src/core/types";
 import { runPaidTool } from "../src/tools";
 
@@ -810,34 +811,66 @@ describe("stock_execution_plan: KKT optimal multi-pool split, TWAP tranching & b
     expect(ghostOnlyPlan.liquidityFilter.filteredExoticOrGhostPoolCount).toBe(1);
   });
 
-  it("validates versioned v2/base Cloudflare Edge pool cache entries and rejects corrupted cache items", async () => {
+  async function withMockEdgeCache(
+    fn: (store: Map<string, Response>) => Promise<void>,
+  ): Promise<void> {
+    clearGeckoCache();
     const store = new Map<string, Response>();
     const prevCaches = (globalThis as unknown as { caches?: unknown }).caches;
     (globalThis as unknown as { caches: unknown }).caches = {
       default: {
-        match: async (k: string) => store.get(k)?.clone(),
-        put: async (k: string, r: Response) => {
-          store.set(k, r.clone());
+        async match(key: string | Request) {
+          const hit = store.get(typeof key === "string" ? key : key.url);
+          return hit ? hit.clone() : undefined;
+        },
+        async put(key: string | Request, res: Response) {
+          store.set(typeof key === "string" ? key : key.url, res.clone());
         },
       },
     };
-    const aaplAddr = "0xb200000000000000000000c2e324d24d7eecd1fb";
-    const edgeKey = `https://cache.base-stock-sentinel.internal/pools/v2/base/${aaplAddr}`;
     try {
+      await fn(store);
+    } finally {
+      clearGeckoCache();
+      if (prevCaches === undefined) delete (globalThis as unknown as { caches?: unknown }).caches;
+      else (globalThis as unknown as { caches: unknown }).caches = prevCaches;
+    }
+  }
+
+  it("validates versioned v3/base Cloudflare Edge pool cache entries and rejects corrupted or mismatched cache items", async () => {
+    const aaplAddr = "0xb200000000000000000000c2e324d24d7eecd1fb";
+    const edgeKey = `https://cache.base-stock-sentinel.internal/pools/v3/base/${aaplAddr}`;
+    await withMockEdgeCache(async (store) => {
       // Seed corrupted pool item (reserveUsd: "bad-string") -> must be rejected by validator
       store.set(
         edgeKey,
         new Response(
           JSON.stringify({
             fetchedAt: Date.now(),
+            network: "base",
+            tokenAddress: aaplAddr,
             provider: "geckoterminal",
-            pools: [{ address: "0x1", name: "AAPLc / USDC", dex: "aero", tokenPriceUsd: 340, reserveUsd: "bad", volume24hUsd: 100 }],
+            pools: [
+              {
+                address: "0xf5fcb9cdafce67d50afef298f88e709d2b946ba6",
+                name: "AAPLc / USDC",
+                dex: "aero",
+                tokenPriceUsd: 340,
+                reserveUsd: "bad",
+                volume24hUsd: 100,
+                fdvUsd: 1000,
+                priceChange24hPct: 0,
+                buys24h: 1,
+                sells24h: 1,
+                uniqueTraders24h: 1,
+                poolCreatedAt: "",
+              },
+            ],
           }),
           { headers: { "content-type": "application/json" } },
         ),
       );
       clearGeckoCache();
-      // Pass custom fetcher -> verify valid edge entry round-trip via default fetch mock
       const prevFetch = globalThis.fetch;
       let upstreamCount = 0;
       globalThis.fetch = (async () => {
@@ -871,14 +904,680 @@ describe("stock_execution_plan: KKT optimal multi-pool split, TWAP tranching & b
         expect(res1.pools).toHaveLength(1);
         expect(store.has(edgeKey)).toBe(true);
 
-        clearGeckoCache(); // Clear in-memory Map so second call reads validated v2/base edge cache
+        clearGeckoCache(); // Clear in-memory Map so second call reads validated v3/base edge cache
         const res2 = await fetchTokenPools(aaplAddr, { symbol: "AAPLc" }, globalThis.fetch);
         expect(upstreamCount).toBe(1); // 0 additional upstream calls
         expect(res2.pools[0].tokenPriceUsd).toBe(346.16);
+
+        // Poisoned edge entry with mismatched tokenAddress or non-base network is rejected
+        clearGeckoCache();
+        const validWritten = (await store.get(edgeKey)!.clone().json()) as Record<string, unknown>;
+        store.set(
+          edgeKey,
+          new Response(
+            JSON.stringify({ ...validWritten, tokenAddress: "0x000000000000000000000000000000000000beef" }),
+            { headers: { "content-type": "application/json" } },
+          ),
+        );
+        await fetchTokenPools(aaplAddr, { symbol: "AAPLc" }, globalThis.fetch);
+        expect(upstreamCount).toBe(2);
+
+        clearGeckoCache();
+        store.set(
+          edgeKey,
+          new Response(JSON.stringify({ ...validWritten, network: "ethereum" }), {
+            headers: { "content-type": "application/json" },
+          }),
+        );
+        await fetchTokenPools(aaplAddr, { symbol: "AAPLc" }, globalThis.fetch);
+        expect(upstreamCount).toBe(3);
       } finally {
         globalThis.fetch = prevFetch;
       }
+    });
+  });
+
+  it("retries transient 429/403 on GeckoTerminal and DexScreener with User-Agent and serves in-memory stale-while-error cache", async () => {
+    clearGeckoCache();
+    const sndkAddr = "0xb200000000000000000000397293Cb8cda9a10c5";
+
+    let geckoCalls = 0;
+    const geckoRetryFetch = (async () => {
+      geckoCalls++;
+      if (geckoCalls === 1) return new Response("rate limited", { status: 429 });
+      return Response.json({
+        data: [
+          {
+            id: "base_0xsndk",
+            type: "pool",
+            attributes: {
+              address: "0x2836e062a3fe75943a7F4A552E2365b98E414E75",
+              name: "SNDKc / USDC",
+              base_token_price_usd: "694.13",
+              reserve_in_usd: "1097267.03",
+              volume_usd: { h24: "14000000" },
+              fdv_usd: "1959200",
+              price_change_percentage: { h24: "2.1" },
+              transactions: { h24: { buys: 400, sells: 380, unique_traders: 210 } },
+            },
+            relationships: {
+              base_token: { data: { id: `base_${sndkAddr.toLowerCase()}`, type: "token" } },
+              dex: { data: { id: "aero-slipstream-base", type: "dex" } },
+            },
+          },
+        ],
+      });
+    }) as unknown as typeof fetch;
+
+    const retryOk = await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, geckoRetryFetch);
+    expect(retryOk.dataSource).toBe("live");
+    expect(retryOk.provider).toBe("geckoterminal");
+    expect(geckoCalls).toBe(2);
+    expect(retryOk.pools[0].tokenPriceUsd).toBe(694.13);
+
+    const downFetch = (async () => new Response("blocked", { status: 403 })) as unknown as typeof fetch;
+    const staleServed = await fetchTokenPools(sndkAddr, { symbol: "SNDKc", bypassCache: true }, downFetch);
+    expect(staleServed.dataSource).toBe("live");
+    expect(staleServed.provider).toBe("geckoterminal");
+    expect(staleServed.pools).toHaveLength(1);
+    expect(staleServed.pools[0].reserveUsd).toBe(1097267.03);
+
+    clearGeckoCache();
+    let dsCalls = 0;
+    let sawUserAgent = false;
+    const dsRetryFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes("api.geckoterminal.com")) return new Response("rate limited", { status: 429 });
+      if (u.startsWith(DEXSCREENER_TOKENS_PREFIX)) {
+        dsCalls++;
+        const ua = new Headers(init?.headers).get("user-agent");
+        if (ua && ua.includes("base-stock-sentinel-mcp")) sawUserAgent = true;
+        if (dsCalls === 1) return new Response("waf", { status: 403 });
+        return Response.json({
+          pairs: [
+            {
+              chainId: "base",
+              dexId: "aero",
+              pairAddress: "0x2836e062a3fe75943a7F4A552E2365b98E414E75",
+              baseToken: { address: sndkAddr, symbol: "SNDKc" },
+              quoteToken: { address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", symbol: "USDC" },
+              priceUsd: "695.00",
+              liquidity: { usd: 1_100_000 },
+              volume: { h24: 12_000_000 },
+            },
+          ],
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const dsRes = await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, dsRetryFetch);
+    expect(dsRes.dataSource).toBe("live");
+    expect(dsRes.provider).toBe("dexscreener");
+    expect(sawUserAgent).toBe(true);
+    expect(dsCalls).toBe(2);
+    expect(dsRes.pools[0].tokenPriceUsd).toBe(695);
+  });
+
+  it("serves stale v3/base Edge Cache on dual outage and rejects expired (>15m) entries", async () => {
+    const sndkAddr = "0xb200000000000000000000397293Cb8cda9a10c5";
+    const sndkLower = sndkAddr.toLowerCase();
+    const edgeKey = `https://cache.base-stock-sentinel.internal/pools/v3/base/${sndkLower}`;
+    const samplePools: DexPool[] = [
+      {
+        address: "0x2836e062a3fe75943a7F4A552E2365b98E414E75",
+        name: "SNDKc / USDC",
+        dex: "aero-slipstream-base",
+        tokenPriceUsd: 694.5,
+        reserveUsd: 1_050_000,
+        volume24hUsd: 11_000_000,
+        fdvUsd: 1_960_000,
+        priceChange24hPct: 1.5,
+        buys24h: 300,
+        sells24h: 280,
+        uniqueTraders24h: 190,
+        poolCreatedAt: "2026-09-10T00:00:00Z",
+      },
+    ];
+
+    await withMockEdgeCache(async (store) => {
+      const prevFetch = globalThis.fetch;
+      globalThis.fetch = (async () => new Response("rate limited", { status: 429 })) as typeof fetch;
+      try {
+        clearGeckoCache();
+        store.set(
+          edgeKey,
+          new Response(
+            JSON.stringify({
+              fetchedAt: Date.now() - 3 * 60 * 1000,
+              network: "base",
+              tokenAddress: sndkLower,
+              provider: "geckoterminal",
+              pools: samplePools,
+            }),
+            { headers: { "content-type": "application/json" } },
+          ),
+        );
+        const edgeStale = await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, globalThis.fetch);
+        expect(edgeStale.dataSource).toBe("live");
+        expect(edgeStale.provider).toBe("geckoterminal");
+        expect(edgeStale.pools).toHaveLength(1);
+        expect(edgeStale.pools[0].tokenPriceUsd).toBe(694.5);
+
+        clearGeckoCache();
+        store.set(
+          edgeKey,
+          new Response(
+            JSON.stringify({
+              fetchedAt: Date.now() - 16 * 60 * 1000,
+              network: "base",
+              tokenAddress: sndkLower,
+              provider: "geckoterminal",
+              pools: samplePools,
+            }),
+            { headers: { "content-type": "application/json" } },
+          ),
+        );
+        const expiredStale = await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, globalThis.fetch);
+        expect(expiredStale.dataSource).toBe("fixture_fallback");
+        expect(expiredStale.pools).toEqual([]);
+      } finally {
+        globalThis.fetch = prevFetch;
+      }
+    });
+  });
+
+  it("writes max-age=900 Edge Cache and preserves stale pools across empty or malformed 200 responses", async () => {
+    const sndkAddr = "0xb200000000000000000000397293Cb8cda9a10c5";
+    const sndkLower = sndkAddr.toLowerCase();
+    const edgeKey = `https://cache.base-stock-sentinel.internal/pools/v3/base/${sndkLower}`;
+
+    await withMockEdgeCache(async (store) => {
+      const prevFetch = globalThis.fetch;
+      let mode: "ok" | "empty" | "malformed" = "ok";
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (mode === "ok") {
+          return Response.json({
+            data: [
+              {
+                id: "base_0xsndk",
+                type: "pool",
+                attributes: {
+                  address: "0x2836e062a3fe75943a7F4A552E2365b98E414E75",
+                  name: "SNDKc / USDC",
+                  base_token_price_usd: "696.00",
+                  reserve_in_usd: "1080000",
+                  volume_usd: { h24: "12000000" },
+                },
+                relationships: {
+                  base_token: { data: { id: `base_${sndkLower}`, type: "token" } },
+                  dex: { data: { id: "aero-slipstream-base", type: "dex" } },
+                },
+              },
+            ],
+          });
+        }
+        if (mode === "empty") {
+          if (u.includes("api.geckoterminal.com")) return Response.json({ data: [] });
+          return Response.json({ pairs: [] });
+        }
+        return Response.json({ unexpected: true });
+      }) as typeof fetch;
+
+      try {
+        clearGeckoCache();
+        await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, globalThis.fetch);
+        expect(store.get(edgeKey)?.headers.get("cache-control")).toBe("public, max-age=900");
+
+        mode = "empty";
+        const emptyLive = await fetchTokenPools(sndkAddr, { symbol: "SNDKc", bypassCache: true }, globalThis.fetch);
+        expect(emptyLive.dataSource).toBe("live");
+        expect(emptyLive.pools).toHaveLength(1);
+        expect(emptyLive.pools[0].tokenPriceUsd).toBe(696);
+
+        mode = "malformed";
+        const rescuedMalformed = await fetchTokenPools(sndkAddr, { symbol: "SNDKc", bypassCache: true }, globalThis.fetch);
+        expect(rescuedMalformed.dataSource).toBe("live");
+        expect(rescuedMalformed.pools).toHaveLength(1);
+        expect(rescuedMalformed.pools[0].tokenPriceUsd).toBe(696);
+
+        // GeckoTerminal 429 + DexScreener pairs:null does NOT overwrite or mask preserved stale pools
+        const gecko429DsNull = (async (input: string | URL | Request) => {
+          const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          if (u.includes("api.geckoterminal.com")) return new Response("rate limited", { status: 429 });
+          return Response.json({ schemaVersion: "1.0.0", pairs: null });
+        }) as typeof fetch;
+        const preserved = await fetchTokenPools(sndkAddr, { symbol: "SNDKc", bypassCache: true }, gecko429DsNull);
+        expect(preserved.dataSource).toBe("live");
+        expect(preserved.pools[0].tokenPriceUsd).toBe(696);
+
+        // Without bypassCache: expired poolCache (only Edge Cache 3m stale exists) + empty 200 -> does NOT write empty poolCache
+        clearGeckoCache();
+        store.set(
+          edgeKey,
+          new Response(
+            JSON.stringify({
+              fetchedAt: Date.now() - 3 * 60 * 1000,
+              network: "base",
+              tokenAddress: sndkLower,
+              provider: "geckoterminal",
+              pools: rescuedMalformed.pools,
+            }),
+            { headers: { "content-type": "application/json" } },
+          ),
+        );
+        mode = "empty";
+        const emptyNoBypass = await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, globalThis.fetch);
+        expect(emptyNoBypass.pools[0].tokenPriceUsd).toBe(696);
+        globalThis.fetch = gecko429DsNull;
+        const nextNoBypass = await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, globalThis.fetch);
+        expect(nextNoBypass.pools[0].tokenPriceUsd).toBe(696);
+      } finally {
+        globalThis.fetch = prevFetch;
+      }
+    });
+  });
+
+  it("does not retry non-transient HTTP 400, non-network TypeError, caller AbortError, or TLS certificate errors", async () => {
+    const sndkAddr = "0xb200000000000000000000397293Cb8cda9a10c5";
+
+    let badReqCalls = 0;
+    const badReqFetch = (async () => {
+      badReqCalls++;
+      return new Response("bad request", { status: 400 });
+    }) as unknown as typeof fetch;
+    expect((await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, badReqFetch)).dataSource).toBe("fixture_fallback");
+    expect(badReqCalls).toBe(3);
+
+    clearGeckoCache();
+    let progErrCalls = 0;
+    const progErrFetch = (async () => {
+      progErrCalls++;
+      throw new TypeError("Cannot read properties of undefined (reading 'x')");
+    }) as unknown as typeof fetch;
+    expect((await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, progErrFetch)).dataSource).toBe("fixture_fallback");
+    expect(progErrCalls).toBe(3);
+
+    clearGeckoCache();
+    let msgMatchCalls = 0;
+    const msgMatchFetch = (async () => {
+      msgMatchCalls++;
+      throw new Error("invalid network config parameter");
+    }) as unknown as typeof fetch;
+    expect((await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, msgMatchFetch)).dataSource).toBe("fixture_fallback");
+    expect(msgMatchCalls).toBe(3);
+
+    clearGeckoCache();
+    let callerAbortCalls = 0;
+    const callerAbortFetch = (async () => {
+      callerAbortCalls++;
+      const e = new Error("caller canceled");
+      e.name = "AbortError";
+      throw e;
+    }) as unknown as typeof fetch;
+    expect((await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, callerAbortFetch)).dataSource).toBe("fixture_fallback");
+    expect(callerAbortCalls).toBe(3);
+
+    clearGeckoCache();
+    let tlsCalls = 0;
+    const tlsFetch = (async () => {
+      tlsCalls++;
+      const e = new TypeError("fetch failed") as TypeError & { cause?: { code?: string } };
+      e.cause = { code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE" };
+      throw e;
+    }) as unknown as typeof fetch;
+    await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, tlsFetch);
+    expect(tlsCalls).toBe(3);
+
+    // Direct SyntaxError thrown by fetcher itself (not JSON body parsing) does NOT retry
+    clearGeckoCache();
+    let fetcherSyntaxCalls = 0;
+    const fetcherSyntaxErr = (async () => {
+      fetcherSyntaxCalls++;
+      throw new SyntaxError("buggy url builder");
+    }) as unknown as typeof fetch;
+    expect((await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, fetcherSyntaxErr)).dataSource).toBe("fixture_fallback");
+    expect(fetcherSyntaxCalls).toBe(3);
+  });
+
+  it("retries transient ECONNRESET and truncated SyntaxError JSON on HTTP 200", async () => {
+    const sndkAddr = "0xb200000000000000000000397293Cb8cda9a10c5";
+
+    clearGeckoCache();
+    let econnCalls = 0;
+    const econnFetch = (async (input: string | URL | Request) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes("api.geckoterminal.com")) {
+        econnCalls++;
+        if (econnCalls === 1) {
+          const e = new TypeError("fetch failed") as TypeError & { cause?: { code?: string } };
+          e.cause = { code: "ECONNRESET" };
+          throw e;
+        }
+        return Response.json({ data: [] });
+      }
+      return Response.json({ pairs: [] });
+    }) as unknown as typeof fetch;
+    const econnRes = await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, econnFetch);
+    expect(econnRes.dataSource).toBe("live");
+    expect(econnCalls).toBe(2);
+
+    clearGeckoCache();
+    let syntaxCalls = 0;
+    const syntaxRetryFetch = (async () => {
+      syntaxCalls++;
+      if (syntaxCalls === 1) {
+        return new Response('{"data":[{"truncated":', {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return Response.json({
+        data: [
+          {
+            id: "base_0xsndk",
+            type: "pool",
+            attributes: {
+              address: "0x2836e062a3fe75943a7F4A552E2365b98E414E75",
+              name: "SNDKc / USDC",
+              base_token_price_usd: "701.25",
+              reserve_in_usd: "1150000",
+              volume_usd: { h24: "12500000" },
+            },
+            relationships: {
+              base_token: { data: { id: `base_${sndkAddr.toLowerCase()}`, type: "token" } },
+              dex: { data: { id: "aero-slipstream-base", type: "dex" } },
+            },
+          },
+        ],
+      });
+    }) as unknown as typeof fetch;
+    const syntaxRes = await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, syntaxRetryFetch);
+    expect(syntaxRes.dataSource).toBe("live");
+    expect(syntaxRes.provider).toBe("geckoterminal");
+    expect(syntaxCalls).toBe(2);
+    expect(syntaxRes.pools[0].tokenPriceUsd).toBe(701.25);
+  });
+
+  it("aborts hung fetchers/bodies/streams, enforces maxBytes on res.json() fallback, and bounds never-settling cancel()", async () => {
+    const sndkAddr = "0xb200000000000000000000397293Cb8cda9a10c5";
+
+    // 1. Fetcher ignoring AbortSignal hangs -> bounded by timeoutMs and retried cleanly
+    let hungFetchCalls = 0;
+    const neverResolvingFetch = (async () => {
+      hungFetchCalls++;
+      return new Promise<Response>(() => {});
+    }) as unknown as typeof fetch;
+    const hungFetchRes = await fetchJsonWithRetry("https://example.test/hang", {
+      fetcher: neverResolvingFetch,
+      timeoutMs: 25,
+      maxRetries: 1,
+      retryDelayMs: 10,
+      label: "HungFetch",
+    });
+    expect(hungFetchRes).toEqual({ ok: false });
+    expect(hungFetchCalls).toBe(2);
+
+    // 2. Oversized JSON through res.json() fallback (no body.getReader, no res.text) and content-length header are rejected by maxBytes
+    const bigJsonOnlyFetch = (async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      body: { cancel: () => Promise.resolve() },
+      json: async () => ({ payload: "x".repeat(200) }),
+    })) as unknown as typeof fetch;
+    const bigJsonRes = await fetchJsonWithRetry("https://example.test/big-json", {
+      fetcher: bigJsonOnlyFetch,
+      timeoutMs: 500,
+      maxRetries: 0,
+      retryDelayMs: 10,
+      label: "BigJson",
+      maxBytes: 64,
+    });
+    expect(bigJsonRes).toEqual({ ok: false });
+
+    let clJsonCalled = false;
+    const bigContentLengthFetch = (async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "content-length": "9999999" }),
+      body: { cancel: () => Promise.resolve() },
+      json: async () => {
+        clJsonCalled = true;
+        return { ok: true };
+      },
+    })) as unknown as typeof fetch;
+    const clRes = await fetchJsonWithRetry("https://example.test/big-cl", {
+      fetcher: bigContentLengthFetch,
+      timeoutMs: 500,
+      maxRetries: 0,
+      retryDelayMs: 10,
+      label: "BigCL",
+      maxBytes: 64,
+    });
+    expect(clRes).toEqual({ ok: false });
+    expect(clJsonCalled).toBe(false);
+
+    // 3. Never-settling res.body.cancel() on error status does NOT hang retry/return
+    let stuckCancelCalls = 0;
+    const stuckCancelFetch = (async () => {
+      stuckCancelCalls++;
+      return {
+        ok: false,
+        status: 503,
+        headers: new Headers(),
+        body: {
+          cancel: () => new Promise<void>(() => {}),
+        },
+      };
+    }) as unknown as typeof fetch;
+    const stuckCancelRes = await fetchJsonWithRetry("https://example.test/stuck-cancel", {
+      fetcher: stuckCancelFetch,
+      timeoutMs: 500,
+      maxRetries: 1,
+      retryDelayMs: 10,
+      label: "StuckCancel",
+    });
+    expect(stuckCancelRes).toEqual({ ok: false });
+    expect(stuckCancelCalls).toBe(2);
+
+    // 4. Hung mock res.json() body read aborts on timeoutMs and safely handles undefined / throwing cancel()
+    clearGeckoCache();
+    let bodyCanceledCount = 0;
+    const hungBodyFetch = (async () => {
+      const idx = bodyCanceledCount;
+      return {
+        ok: true,
+        status: 200,
+        body: {
+          cancel() {
+            bodyCanceledCount++;
+            if (idx === 0) return undefined;
+            if (idx === 1) throw new Error("sync cancel failure");
+            return Promise.reject(new Error("async cancel failure"));
+          },
+        },
+        json: () => new Promise(() => {}),
+      };
+    }) as unknown as typeof fetch;
+    const hungRes = await fetchTokenPools(sndkAddr, { symbol: "SNDKc", timeoutMs: 25 }, hungBodyFetch);
+    expect(hungRes.dataSource).toBe("fixture_fallback");
+    expect(bodyCanceledCount).toBeGreaterThanOrEqual(4);
+
+    // 5. Hung real Response(ReadableStream) cancels cleanly via reader.cancel(), throws AbortError, and retries (6 calls)
+    clearGeckoCache();
+    let realStreamCanceled = 0;
+    let realStreamCalls = 0;
+    const realStreamFetch = (async () => {
+      realStreamCalls++;
+      return new Response(
+        new ReadableStream({
+          start() {},
+          cancel() {
+            realStreamCanceled++;
+          },
+        }),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch;
+    const realHungRes = await fetchTokenPools(sndkAddr, { symbol: "SNDKc", timeoutMs: 25 }, realStreamFetch);
+    expect(realHungRes.dataSource).toBe("fixture_fallback");
+    expect(realStreamCalls).toBe(6);
+    expect(realStreamCanceled).toBe(6);
+  });
+
+  it("handles malformed upstream payloads and preserves non-bypass stale rescue across TTL expiry", async () => {
+    const sndkAddr = "0xb200000000000000000000397293Cb8cda9a10c5";
+
+    const geckoMalformedDsLive = (async (input: string | URL | Request) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes("api.geckoterminal.com")) return Response.json({ unexpected: true });
+      if (u.startsWith(DEXSCREENER_TOKENS_PREFIX)) {
+        return Response.json({
+          pairs: [
+            {
+              chainId: "base",
+              dexId: "aero",
+              pairAddress: "0x2836e062a3fe75943a7F4A552E2365b98E414E75",
+              baseToken: { address: sndkAddr, symbol: "SNDKc" },
+              quoteToken: { address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", symbol: "USDC" },
+              priceUsd: "697.00",
+              liquidity: { usd: 1_100_000 },
+              volume: { h24: 12_000_000 },
+            },
+          ],
+        });
+      }
+      return Response.json({ pairs: [] });
+    }) as typeof fetch;
+    const malformedFallbackRes = await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, geckoMalformedDsLive);
+    expect(malformedFallbackRes.dataSource).toBe("live");
+    expect(malformedFallbackRes.provider).toBe("dexscreener");
+    expect(malformedFallbackRes.pools[0].tokenPriceUsd).toBe(697);
+
+    clearGeckoCache();
+    const geckoNullArrayDsDown = (async (input: string | URL | Request) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes("api.geckoterminal.com")) return Response.json({ data: [null] });
+      return new Response("rate limited", { status: 429 });
+    }) as typeof fetch;
+    expect((await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, geckoNullArrayDsDown)).dataSource).toBe("fixture_fallback");
+
+    clearGeckoCache();
+    const dsPairsNullNoSchema = (async (input: string | URL | Request) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes("api.geckoterminal.com")) return new Response("rate limited", { status: 429 });
+      return Response.json({ pairs: null });
+    }) as typeof fetch;
+    expect((await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, dsPairsNullNoSchema)).dataSource).toBe("fixture_fallback");
+
+    clearGeckoCache();
+    const baseNow = Date.now();
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(baseNow);
+    try {
+      let mode: "ok" | "empty" = "ok";
+      const ttlFetch = (async (input: string | URL | Request) => {
+        const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (mode === "ok") {
+          return Response.json({
+            data: [
+              {
+                id: "base_0xsndk",
+                type: "pool",
+                attributes: {
+                  address: "0x2836e062a3fe75943a7F4A552E2365b98E414E75",
+                  name: "SNDKc / USDC",
+                  base_token_price_usd: "696.00",
+                  reserve_in_usd: "1080000",
+                  volume_usd: { h24: "12000000" },
+                },
+                relationships: {
+                  base_token: { data: { id: `base_${sndkAddr.toLowerCase()}`, type: "token" } },
+                  dex: { data: { id: "aero-slipstream-base", type: "dex" } },
+                },
+              },
+            ],
+          });
+        }
+        if (u.includes("api.geckoterminal.com")) return Response.json({ data: [] });
+        return Response.json({ pairs: [] });
+      }) as typeof fetch;
+
+      await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, ttlFetch);
+      nowSpy.mockReturnValue(baseNow + 90_000); // >60s fresh TTL, <15m stale TTL
+      mode = "empty";
+      const afterTtlEmpty = await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, ttlFetch);
+      expect(afterTtlEmpty.pools).toHaveLength(1);
+      expect(afterTtlEmpty.pools[0].tokenPriceUsd).toBe(696);
+      const followUpNoBypass = await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, ttlFetch);
+      expect(followUpNoBypass.pools[0].tokenPriceUsd).toBe(696);
+
+      const rateLimited = (async () => new Response("rate limited", { status: 429 })) as typeof fetch;
+      const afterTtl429 = await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, rateLimited);
+      expect(afterTtl429.pools[0].tokenPriceUsd).toBe(696);
+
+      nowSpy.mockReturnValue(baseNow + 16 * 60_000);
+      const afterStaleExpired = await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, rateLimited);
+      expect(afterStaleExpired.dataSource).toBe("fixture_fallback");
+      expect(afterStaleExpired.pools).toEqual([]);
     } finally {
+      nowSpy.mockRestore();
+    }
+
+    // Gecko {data:[]} + DexScreener 429 does NOT cache empty [] in poolCache (subsequent call still reaches DexScreener)
+    clearGeckoCache();
+    let dsSawFollowUp = 0;
+    const geckoEmptyDs429 = (async (input: string | URL | Request) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes("api.geckoterminal.com")) return Response.json({ data: [] });
+      dsSawFollowUp++;
+      return new Response("rate limited", { status: 429 });
+    }) as typeof fetch;
+    const partialEmpty = await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, geckoEmptyDs429);
+    expect(partialEmpty.pools).toEqual([]);
+    const callsAfterFirst = dsSawFollowUp;
+    expect(callsAfterFirst).toBeGreaterThan(0);
+    await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, geckoEmptyDs429);
+    expect(dsSawFollowUp).toBeGreaterThan(callsAfterFirst);
+
+    // Never-settling caches.default.put() does NOT hang fetchTokenPools
+    clearGeckoCache();
+    const prevCaches = (globalThis as unknown as { caches?: unknown }).caches;
+    const prevFetch = globalThis.fetch;
+    (globalThis as unknown as { caches: unknown }).caches = {
+      default: {
+        match: async () => undefined,
+        put: () => new Promise<void>(() => {}),
+      },
+    };
+    globalThis.fetch = (async () =>
+      Response.json({
+        data: [
+          {
+            id: "base_0xsndk",
+            type: "pool",
+            attributes: {
+              address: "0x2836e062a3fe75943a7F4A552E2365b98E414E75",
+              name: "SNDKc / USDC",
+              base_token_price_usd: "705.00",
+              reserve_in_usd: "1200000",
+              volume_usd: { h24: "13000000" },
+            },
+            relationships: {
+              base_token: { data: { id: `base_${sndkAddr.toLowerCase()}`, type: "token" } },
+              dex: { data: { id: "aero-slipstream-base", type: "dex" } },
+            },
+          },
+        ],
+      })) as typeof fetch;
+    try {
+      const hungPutRes = await fetchTokenPools(sndkAddr, { symbol: "SNDKc" }, globalThis.fetch);
+      expect(hungPutRes.dataSource).toBe("live");
+      expect(hungPutRes.pools[0].tokenPriceUsd).toBe(705);
+    } finally {
+      clearGeckoCache();
+      globalThis.fetch = prevFetch;
       if (prevCaches === undefined) delete (globalThis as unknown as { caches?: unknown }).caches;
       else (globalThis as unknown as { caches: unknown }).caches = prevCaches;
     }

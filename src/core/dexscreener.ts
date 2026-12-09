@@ -1,9 +1,13 @@
+import { fetchJsonWithRetry } from "./httpRetry.js";
 import type { DexPool } from "./types.js";
 
 export const DEXSCREENER_TOKENS_PREFIX = "https://api.dexscreener.com/latest/dex/tokens/";
 export const DEXSCREENER_SEARCH_PREFIX = "https://api.dexscreener.com/latest/dex/search?q=";
 
 const FETCH_TIMEOUT_MS = 8_000;
+const MAX_FETCH_TIMEOUT_MS = 30_000;
+const MAX_RETRIES = 1;
+const RETRY_DELAY_MS = 100;
 
 function num(v: unknown, fallback = 0): number {
   if (typeof v === "number") return Number.isFinite(v) ? v : fallback;
@@ -118,27 +122,33 @@ async function fetchDexScreenerUrl(
   url: string,
   tokenAddrLower: string,
   fetcher: typeof fetch,
+  timeoutMs = FETCH_TIMEOUT_MS,
+  deadlineMs?: number,
 ): Promise<{ ok: boolean; pools: DexPool[] }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-  try {
-    const res = await fetcher(url, {
-      method: "GET",
-      headers: { accept: "application/json" },
-      signal: controller.signal,
-    });
-    if (!res.ok) return { ok: false, pools: [] };
-    const json = (await res.json()) as { pairs?: unknown };
-    const rawPairs = Array.isArray(json?.pairs) ? (json.pairs as Record<string, unknown>[]) : [];
-    const parsed = rawPairs
-      .map((item) => (item && typeof item === "object" ? parseDexScreenerPair(item, tokenAddrLower) : null))
-      .filter((p): p is DexPool => p !== null);
-    return { ok: true, pools: dedupeAndSortPools(parsed) };
-  } catch {
+  const res = await fetchJsonWithRetry<{ pairs?: unknown; schemaVersion?: unknown }>(url, {
+    fetcher,
+    timeoutMs,
+    maxRetries: MAX_RETRIES,
+    retryDelayMs: RETRY_DELAY_MS,
+    label: "DexScreener",
+    deadlineMs,
+  });
+  if (!res.ok) {
     return { ok: false, pools: [] };
-  } finally {
-    clearTimeout(timer);
   }
+  const json = res.data;
+  const hasValidPairsField =
+    Boolean(json) &&
+    typeof json === "object" &&
+    (Array.isArray(json.pairs) || (json.pairs === null && typeof json.schemaVersion === "string"));
+  if (!hasValidPairsField) {
+    return { ok: false, pools: [] };
+  }
+  const rawPairs = Array.isArray(json.pairs) ? (json.pairs as Record<string, unknown>[]) : [];
+  const parsed = rawPairs
+    .map((item) => (item && typeof item === "object" ? parseDexScreenerPair(item, tokenAddrLower) : null))
+    .filter((p): p is DexPool => p !== null);
+  return { ok: true, pools: dedupeAndSortPools(parsed) };
 }
 
 export interface DexScreenerPoolsResult {
@@ -154,7 +164,7 @@ export interface DexScreenerPoolsResult {
  */
 export async function fetchDexScreenerBasePools(
   contractAddress: string,
-  options: { symbol?: string } = {},
+  options: { symbol?: string; timeoutMs?: number; deadlineMs?: number } = {},
   fetcher: typeof fetch = fetch,
 ): Promise<DexScreenerPoolsResult> {
   const trimmed = contractAddress.trim();
@@ -162,11 +172,21 @@ export async function fetchDexScreenerBasePools(
     throw new Error("contractAddress must be a valid 42-character Base 0x EVM address");
   }
   const addrLower = trimmed.toLowerCase();
+  const timeoutMs =
+    typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.min(MAX_FETCH_TIMEOUT_MS, options.timeoutMs)
+      : FETCH_TIMEOUT_MS;
+  const deadlineMs =
+    typeof options.deadlineMs === "number" && Number.isFinite(options.deadlineMs)
+      ? options.deadlineMs
+      : Date.now() + Math.min(MAX_FETCH_TIMEOUT_MS, timeoutMs * 4 + 1_000);
 
   const primary = await fetchDexScreenerUrl(
     `${DEXSCREENER_TOKENS_PREFIX}${addrLower}`,
     addrLower,
     fetcher,
+    timeoutMs,
+    deadlineMs,
   );
   if (primary.pools.length > 0) {
     return primary;
@@ -178,6 +198,8 @@ export async function fetchDexScreenerBasePools(
       `${DEXSCREENER_SEARCH_PREFIX}${encodeURIComponent(rawSymbol)}`,
       addrLower,
       fetcher,
+      timeoutMs,
+      deadlineMs,
     );
     if (search.pools.length > 0) {
       return search;
