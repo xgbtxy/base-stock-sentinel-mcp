@@ -4,6 +4,7 @@ import type { DataSourceMode, DexPool } from "./types.js";
 
 const GECKO_BASE_POOLS_PREFIX = "https://api.geckoterminal.com/api/v2/networks/base/tokens/";
 const POOL_CACHE_TTL_MS = 60 * 1000;
+const POOL_EDGE_CACHE_PREFIX = "https://cache.base-stock-sentinel.internal/base-dex-pools-v3/";
 const FETCH_TIMEOUT_MS = 8_000;
 const USER_AGENT = "base-stock-sentinel-mcp/0.3.0 (+https://github.com/xgbtxy/base-stock-sentinel-mcp)";
 
@@ -13,6 +14,68 @@ interface PoolCacheEntry {
   fetchedAt: number;
   pools: DexPool[];
   provider: PoolProvider;
+}
+
+interface CfEdgeCache {
+  match(request: Request | string): Promise<Response | undefined>;
+  put(request: Request | string, response: Response): Promise<void>;
+}
+
+function getEdgeCache(): CfEdgeCache | null {
+  try {
+    const g = globalThis as unknown as { caches?: { default?: CfEdgeCache } };
+    const def = g.caches?.default;
+    if (def && typeof def.match === "function" && typeof def.put === "function") {
+      return def;
+    }
+  } catch {
+    // Non-Workers runtime
+  }
+  return null;
+}
+
+async function readEdgePoolCache(addrLower: string): Promise<PoolCacheEntry | null> {
+  const edge = getEdgeCache();
+  if (!edge) return null;
+  try {
+    const hit = await edge.match(`${POOL_EDGE_CACHE_PREFIX}${addrLower}`);
+    if (!hit) return null;
+    const parsed = (await hit.json()) as Partial<PoolCacheEntry>;
+    if (
+      typeof parsed?.fetchedAt === "number" &&
+      Date.now() - parsed.fetchedAt < POOL_CACHE_TTL_MS &&
+      Array.isArray(parsed.pools) &&
+      (parsed.provider === "geckoterminal" || parsed.provider === "dexscreener")
+    ) {
+      return {
+        fetchedAt: parsed.fetchedAt,
+        pools: parsed.pools,
+        provider: parsed.provider,
+      };
+    }
+  } catch {
+    // Ignore edge cache read errors
+  }
+  return null;
+}
+
+async function writeEdgePoolCache(addrLower: string, entry: PoolCacheEntry): Promise<void> {
+  const edge = getEdgeCache();
+  if (!edge) return;
+  try {
+    const ttlSec = Math.max(15, Math.floor(POOL_CACHE_TTL_MS / 1000));
+    await edge.put(
+      `${POOL_EDGE_CACHE_PREFIX}${addrLower}`,
+      new Response(JSON.stringify(entry), {
+        headers: {
+          "content-type": "application/json",
+          "cache-control": `public, max-age=${ttlSec}`,
+        },
+      }),
+    );
+  } catch {
+    // Ignore edge cache write errors
+  }
 }
 
 const poolCache = new Map<string, PoolCacheEntry>();
@@ -103,6 +166,7 @@ export async function fetchTokenPools(
   }
 
   const now = Date.now();
+  const useEdgeCache = !options.bypassCache && fetcher === fetch;
   const cached = poolCache.get(addrLower);
   if (!options.bypassCache && cached && now - cached.fetchedAt < POOL_CACHE_TTL_MS) {
     return {
@@ -110,6 +174,18 @@ export async function fetchTokenPools(
       dataSource: "live",
       provider: cached.provider,
     };
+  }
+
+  if (useEdgeCache) {
+    const edgeHit = await readEdgePoolCache(addrLower);
+    if (edgeHit) {
+      poolCache.set(addrLower, edgeHit);
+      return {
+        pools: edgeHit.pools.map((p) => ({ ...p })),
+        dataSource: "live",
+        provider: edgeHit.provider,
+      };
+    }
   }
 
   const url = `${GECKO_BASE_POOLS_PREFIX}${addrLower}/pools`;
@@ -141,7 +217,9 @@ export async function fetchTokenPools(
   }
 
   if (geckoOk && geckoPools.length > 0) {
-    poolCache.set(addrLower, { fetchedAt: now, pools: geckoPools, provider: "geckoterminal" });
+    const entry: PoolCacheEntry = { fetchedAt: now, pools: geckoPools, provider: "geckoterminal" };
+    poolCache.set(addrLower, entry);
+    if (useEdgeCache) await writeEdgePoolCache(addrLower, entry);
     return {
       pools: geckoPools.map((p) => ({ ...p })),
       dataSource: "live",
@@ -152,7 +230,9 @@ export async function fetchTokenPools(
   // Automatic fallback to DexScreener Base API when GeckoTerminal rate-limits (429), errors, or returns empty pools
   const ds = await fetchDexScreenerBasePools(addrLower, { symbol: options.symbol }, fetcher);
   if (ds.ok && ds.pools.length > 0) {
-    poolCache.set(addrLower, { fetchedAt: now, pools: ds.pools, provider: "dexscreener" });
+    const entry: PoolCacheEntry = { fetchedAt: now, pools: ds.pools, provider: "dexscreener" };
+    poolCache.set(addrLower, entry);
+    if (useEdgeCache) await writeEdgePoolCache(addrLower, entry);
     return {
       pools: ds.pools.map((p) => ({ ...p })),
       dataSource: "live",

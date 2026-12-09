@@ -87,6 +87,7 @@ export interface StockInspectReport {
   };
   liquidity: {
     poolCount: number;
+    quarantinedPoolCount?: number;
     totalLiquidityUsd: number;
     totalVolume24hUsd: number;
     primaryPoolAddress: string | null;
@@ -299,6 +300,7 @@ export interface StockExecutionPlanReport {
     observedPoolCount: number;
     eligiblePoolCount: number;
     filteredDustPoolCount: number;
+    filteredExoticOrGhostPoolCount?: number;
     totalEligibleLiquidityUsd: number;
     totalOneSidedDepthUsd: number;
     crossPoolSpreadBps: number;

@@ -219,10 +219,10 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
 
   <section class="toolbar">
     <input id="tickerInput" type="text" value="GOOGLc" placeholder="Ticker (GOOGLc) or 0x..." />
-    <button class="primary" id="btnInspect">Inspect Sample ($0)</button>
-    <button class="chip" data-ticker="NVDAc">NVDAc</button>
+    <button class="primary" id="btnInspect">Inspect Stock ($0)</button>
+    <button class="chip" data-ticker="NVDAc">NVDAc (drift)</button>
     <button class="chip" data-ticker="GOOGLc">GOOGLc (drift)</button>
-    <button class="chip" data-ticker="MSTRc">MSTRc</button>
+    <button class="chip" data-ticker="METAc">METAc</button>
     <button class="chip" data-ticker="AAPLc">AAPLc</button>
     <button class="chip" data-ticker="SNDKc">SNDKc (8x)</button>
     <button class="chip trap" data-ticker="THINc">THINc (trap)</button>
@@ -230,6 +230,9 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
     <button id="btnRadar">Multiplier Drift Radar</button>
     <button id="btnCompare">1-Click Compare Matrix</button>
     <button id="btn402">Inspect Live 402</button>
+    <label class="status" style="margin-left:auto;display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+      <input id="liveModeToggle" type="checkbox" checked /> Live Base Mainnet
+    </label>
   </section>
 
   <div class="grid">
@@ -361,10 +364,13 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
       ["Risk Score", "<span class='" + riskCls + "'>" + d.risk.score + "/100 (" + d.risk.level + ")</span>"]
     ].map((pair) => "<div class='kpi'><div class='lbl'>" + pair[0] + "</div><div class='val'>" + pair[1] + "</div></div>").join("");
 
-    const tags = d.risk.tags && d.risk.tags.length
+    const baseTags = d.risk.tags && d.risk.tags.length
       ? d.risk.tags.map((t) => "<span class='tag'>" + esc(t) + "</span>").join("")
       : "<span class='tag ok'>NO_CRITICAL_FLAGS</span>";
-    $("riskTags").innerHTML = tags;
+    const quarBadge = Number(d.liquidity.quarantinedPoolCount || 0) > 0
+      ? "<span class='tag ok'>QUARANTINED_" + Number(d.liquidity.quarantinedPoolCount) + "_EXOTIC_OR_GHOST_POOLS</span>"
+      : "";
+    $("riskTags").innerHTML = baseTags + quarBadge;
     $("slippageSvg").innerHTML = renderSlippageSvg(d.slippage);
 
     const rows = (d.pools || []).map((p) => (
@@ -426,7 +432,16 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
       "<tr><td>" + esc(a.poolName) + "</td><td>" + esc(a.dex) + "</td><td>" + fmtUsd(a.oneSidedDepthUsd) + "</td><td>" + Number(a.weightPct).toFixed(1) + "%</td><td>" + fmtUsd(a.allocationUsd) + "</td><td>" + fmtUsd(a.trancheAllocationUsd) + "</td><td>" + Number(a.poolSlippageBps).toFixed(1) + " bps</td></tr>"
     )).join("");
     $("execAllocWrap").innerHTML = "<table><thead><tr><th>Pool</th><th>DEX</th><th>1-Side Depth</th><th>Weight</th><th>Full Clip</th><th>Tranche</th><th>Split Bps</th></tr></thead><tbody>" + (rows || "<tr><td colspan='7'>No routable pools (&gt;= $500 TVL)</td></tr>") + "</tbody></table>";
-    $("execAdvisoryLine").textContent = plan.multiplierAdvisory.advisory + " | planDigest: " + plan.planDigest.slice(0, 20) + "...";
+    const lf = plan.liquidityFilter || {};
+    const exclNote = Number(lf.filteredExoticOrGhostPoolCount || 0) > 0
+      ? " | Quarantined " + Number(lf.filteredExoticOrGhostPoolCount) + " exotic/ghost pool(s)"
+      : "";
+    $("execAdvisoryLine").textContent = plan.multiplierAdvisory.advisory + exclNote + " | planDigest: " + plan.planDigest.slice(0, 20) + "...";
+  }
+
+  function isLiveMode() {
+    const el = $("liveModeToggle");
+    return !el || !!el.checked;
   }
 
   async function runExecutionPlan(clipOverride) {
@@ -445,7 +460,7 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
       const r = await fetch("/api/stock-execution-plan?sample=true", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ query: q, clip_usd: currentClipUsd, max_slippage_bps: maxBps })
+        body: JSON.stringify({ query: q, clip_usd: currentClipUsd, max_slippage_bps: maxBps, demo: !isLiveMode() })
       });
       const j = await r.json();
       if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
@@ -467,7 +482,7 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
       const r = await fetch("/api/stock-inspect?sample=true", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ query: q })
+        body: JSON.stringify({ query: q, demo: !isLiveMode() })
       });
       const j = await r.json();
       if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
@@ -520,12 +535,14 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
   }
 
   async function runCompare() {
-    $("compareStatus").textContent = "Comparing NVDAc, GOOGLc, MSTRc, THINc...";
+    const live = isLiveMode();
+    const cohort = live ? ["NVDAc", "GOOGLc", "METAc", "SNDKc"] : ["NVDAc", "GOOGLc", "MSTRc", "THINc"];
+    $("compareStatus").textContent = "Comparing " + cohort.join(", ") + " (" + (live ? "live" : "fixture") + ")...";
     try {
       const r = await fetch("/api/stock-compare?sample=true", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ queries: ["NVDAc", "GOOGLc", "MSTRc", "THINc"] })
+        body: JSON.stringify({ queries: cohort, demo: !live })
       });
       const j = await r.json();
       $("compareStatus").textContent = j.recommendedRoute ? "Best: " + j.recommendedRoute.symbol : "NO SAFE PICK";
@@ -565,10 +582,11 @@ export function renderTerminalHtml(origin: string, env: X402Env): string {
 
   $("btnInspect").addEventListener("click", () => inspectTicker($("tickerInput").value.trim() || "GOOGLc"));
   $("btnExecSim").addEventListener("click", () => runExecutionPlan());
-  $("btnCatalogLive").addEventListener("click", () => loadCatalog(false));
+  $("btnCatalogLive").addEventListener("click", () => loadCatalog(!isLiveMode()));
   $("btnRadar").addEventListener("click", () => runRadar());
   $("btnCompare").addEventListener("click", () => runCompare());
   $("btn402").addEventListener("click", () => inspect402());
+  $("liveModeToggle").addEventListener("change", () => inspectTicker($("tickerInput").value.trim() || "GOOGLc"));
   $("btnCopyClaude").addEventListener("click", () => copyText(CLAUDE_CFG));
   $("btnCopyCursor").addEventListener("click", () => copyText(CURSOR_CFG));
   $("btnCopyCurl").addEventListener("click", () => copyText(CURL_402));

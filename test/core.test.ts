@@ -6,6 +6,9 @@ import {
   buildMultiplierRadar,
   compareStocks,
   computeSlippageCurve,
+  extractCounterpartySymbol,
+  isDormantGhostPool,
+  isStandardSettlementPool,
   MIN_ROUTABLE_POOL_USD,
   SAFE_SLIPPAGE_PCT,
 } from "../src/core/analytics";
@@ -688,5 +691,103 @@ describe("stock_execution_plan: KKT optimal multi-pool split, TWAP tranching & b
     expect(dirtyPlan.executionRegime).toBe("NO_LIQUIDITY");
     expect(Number.isFinite(dirtyPlan.multiplierAdvisory.dexPriceUsd)).toBe(true);
     expect(dirtyPlan.multiplierAdvisory.dexPriceUsd).toBeGreaterThan(0);
+  });
+
+  it("quarantines exotic meme-counterparty hooks (MEAT/METAc, DGUY/AMZNc) and dormant ghost-TVL hooks from pricing, spread & KKT execution splits", async () => {
+    const meta = {
+      ...FIXTURE_TOKENS[0],
+      symbol: "METAc",
+      name: "Meta Platforms Inc.",
+      contract_address: "0xb2000000000000000000008bC8786B856E61707C",
+      multiplier: 1.0003137922895982,
+    };
+    const realAeroUsdc: DexPool = {
+      address: "0xaaaa000000000000000000000000000000000001",
+      name: "METAc / USDC",
+      dex: "aero-slipstream-base",
+      tokenPriceUsd: 652.1,
+      reserveUsd: 1_182_090,
+      volume24hUsd: 12_418_047,
+      fdvUsd: 14_000_000,
+      priceChange24hPct: 0.9,
+      buys24h: 1800,
+      sells24h: 1750,
+      uniqueTraders24h: 820,
+      poolCreatedAt: "2026-09-01T00:00:00Z",
+    };
+    const realUniWeth: DexPool = {
+      address: "0xaaaa000000000000000000000000000000000002",
+      name: "WETH / METAc 0.05%",
+      dex: "uniswap-v3-base",
+      tokenPriceUsd: 652.45,
+      reserveUsd: 128_000,
+      volume24hUsd: 86_000,
+      fdvUsd: 14_010_000,
+      priceChange24hPct: 0.92,
+      buys24h: 190,
+      sells24h: 180,
+      uniqueTraders24h: 110,
+      poolCreatedAt: "2026-09-02T00:00:00Z",
+    };
+    // Exotic meme-counterparty V4 hook with inflated paper TVL and $0.12 24h volume
+    const exoticMeatHook: DexPool = {
+      address: "0xbbbb000000000000000000000000000000000003",
+      name: "MEAT / METAc v4",
+      dex: "uniswap-v4-base",
+      tokenPriceUsd: 664.88,
+      reserveUsd: 89_166.15,
+      volume24hUsd: 0.12,
+      fdvUsd: 14_500_000,
+      priceChange24hPct: 0,
+      buys24h: 1,
+      sells24h: 0,
+      uniqueTraders24h: 1,
+      poolCreatedAt: "2026-11-15T00:00:00Z",
+    };
+    // Dormant ghost USDC V4 hook ($50k paper TVL, $0.50 24h vol, stale off-market price)
+    const dormantGhostUsdc: DexPool = {
+      address: "0xcccc000000000000000000000000000000000004",
+      name: "METAc / USDC v4",
+      dex: "uniswap-v4-base",
+      tokenPriceUsd: 678.0,
+      reserveUsd: 50_000,
+      volume24hUsd: 0.5,
+      fdvUsd: 14_800_000,
+      priceChange24hPct: 0,
+      buys24h: 1,
+      sells24h: 0,
+      uniqueTraders24h: 1,
+      poolCreatedAt: "2026-11-20T00:00:00Z",
+    };
+
+    expect(extractCounterpartySymbol("MEAT / METAc v4", "METAc")).toBe("MEAT");
+    expect(extractCounterpartySymbol("WETH / METAc 0.05%", "METAc")).toBe("WETH");
+    expect(isStandardSettlementPool(exoticMeatHook, "METAc")).toBe(false);
+    expect(isStandardSettlementPool(realUniWeth, "METAc")).toBe(true);
+    expect(isDormantGhostPool(dormantGhostUsdc)).toBe(true);
+    expect(isDormantGhostPool(realAeroUsdc)).toBe(false);
+
+    const mixedPools = [realAeroUsdc, exoticMeatHook, realUniWeth, dormantGhostUsdc];
+    const report = await analyzeStock(meta, mixedPools, BASE_CHAIN_FIXTURE, "live");
+    expect(report.liquidity.poolCount).toBe(2);
+    expect(report.liquidity.quarantinedPoolCount).toBe(2);
+    expect(report.liquidity.crossPoolSpreadBps).toBeLessThan(15); // ~5 bps instead of >400 bps!
+    expect(report.risk.tags).not.toContain("CROSS_POOL_DISPERSION");
+
+    const plan = await buildExecutionPlan(meta, mixedPools, BASE_CHAIN_FIXTURE, "live", {
+      clipUsd: 25_000,
+      maxSlippageBps: 150,
+    });
+    expect(plan.executable).toBe(true);
+    expect(plan.liquidityFilter.observedPoolCount).toBe(4);
+    expect(plan.liquidityFilter.eligiblePoolCount).toBe(2);
+    expect(plan.liquidityFilter.filteredExoticOrGhostPoolCount).toBe(2);
+    expect(plan.allocations.map((a) => a.poolName)).toEqual(["METAc / USDC", "WETH / METAc 0.05%"]);
+
+    // If ONLY exotic non-settlement meme hooks exist, execution planner refuses to route (NO_LIQUIDITY)
+    const exoticOnlyPlan = await buildExecutionPlan(meta, [exoticMeatHook], BASE_CHAIN_FIXTURE, "live");
+    expect(exoticOnlyPlan.executable).toBe(false);
+    expect(exoticOnlyPlan.executionRegime).toBe("NO_LIQUIDITY");
+    expect(exoticOnlyPlan.liquidityFilter.filteredExoticOrGhostPoolCount).toBe(1);
   });
 });

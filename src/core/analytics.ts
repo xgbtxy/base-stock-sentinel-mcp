@@ -27,6 +27,78 @@ export const MAX_EXECUTION_CLIP_USD = 500_000;
 export const DEFAULT_MAX_SLIPPAGE_BPS = 150;
 export const MIN_MAX_SLIPPAGE_BPS = 10;
 export const MAX_MAX_SLIPPAGE_BPS = 1_000;
+export const GHOST_POOL_MIN_RESERVE_USD = 5_000;
+export const GHOST_POOL_MIN_VOL24H_USD = 10;
+
+/**
+ * Institutional & canonical Base DEX settlement quote assets eligible for direct equity order routing.
+ * Excludes arbitrary third-party meme/exotic tokens paired against B20 contracts on permissionless V3/V4 hooks.
+ */
+export const STANDARD_SETTLEMENT_QUOTES = new Set([
+  "USDC",
+  "USDBC",
+  "USDT",
+  "USDT0",
+  "USD₮0",
+  "DAI",
+  "USDS",
+  "EURC",
+  "WETH",
+  "ETH",
+  "CBBTC",
+  "WBTC",
+  "CBETH",
+  "WSTETH",
+]);
+
+export function extractCounterpartySymbol(poolName: string, tokenSymbol: string): string {
+  const parts = poolName.split("/");
+  if (parts.length < 2) return "";
+  const left = (parts[0]?.trim().split(/\s+/)[0] ?? "").trim();
+  const right = (parts[1]?.trim().split(/\s+/)[0] ?? "").trim();
+  const symLower = tokenSymbol.trim().toLowerCase();
+  if (left.toLowerCase() === symLower) return right;
+  if (right.toLowerCase() === symLower) return left;
+  return right;
+}
+
+export function isStandardSettlementPool(pool: DexPool, tokenSymbol: string): boolean {
+  const counterparty = extractCounterpartySymbol(pool.name, tokenSymbol);
+  if (!counterparty) return true;
+  return STANDARD_SETTLEMENT_QUOTES.has(counterparty.toUpperCase());
+}
+
+export function isDormantGhostPool(pool: DexPool): boolean {
+  return (
+    Number.isFinite(pool.reserveUsd) &&
+    pool.reserveUsd >= GHOST_POOL_MIN_RESERVE_USD &&
+    (!Number.isFinite(pool.volume24hUsd) || pool.volume24hUsd < GHOST_POOL_MIN_VOL24H_USD)
+  );
+}
+
+/**
+ * Selects clean settlement-grade Base DEX pools, quarantining exotic/meme counterparty hooks
+ * (e.g. MEAT/METAc, DGUY/AMZNc) and dormant zero-volume ghost-TVL hooks whenever active
+ * standard-quote (USDC/WETH/cbBTC/etc.) pools exist.
+ */
+export function selectCleanSettlementPools(
+  rawPools: DexPool[],
+  tokenSymbol: string,
+): { cleanPools: DexPool[]; quarantinedCount: number } {
+  const valid = rawPools.filter((p) => p && typeof p.name === "string");
+  if (valid.length === 0) return { cleanPools: [], quarantinedCount: 0 };
+
+  const stdPools = valid.filter((p) => isStandardSettlementPool(p, tokenSymbol));
+  const activeStdPools = stdPools.filter((p) => !isDormantGhostPool(p));
+
+  if (activeStdPools.length > 0) {
+    return { cleanPools: activeStdPools, quarantinedCount: valid.length - activeStdPools.length };
+  }
+  if (stdPools.length > 0) {
+    return { cleanPools: stdPools, quarantinedCount: valid.length - stdPools.length };
+  }
+  return { cleanPools: valid, quarantinedCount: 0 };
+}
 
 function round(n: number, digits = 2): number {
   if (!Number.isFinite(n)) return 0;
@@ -103,7 +175,8 @@ export async function analyzeStock(
   protocol: B20ChainConfig,
   dataSource: DataSourceMode,
 ): Promise<StockInspectReport> {
-  const pools = [...rawPools].sort((a, b) => b.reserveUsd - a.reserveUsd);
+  const { cleanPools, quarantinedCount } = selectCleanSettlementPools(rawPools, token.symbol);
+  const pools = [...cleanPools].sort((a, b) => b.reserveUsd - a.reserveUsd);
   const primaryPool = pools[0] ?? null;
 
   const totalLiquidityUsd = round(pools.reduce((s, p) => s + p.reserveUsd, 0), 2);
@@ -288,6 +361,7 @@ export async function analyzeStock(
     },
     liquidity: {
       poolCount: pools.length,
+      quarantinedPoolCount: quarantinedCount,
       totalLiquidityUsd,
       totalVolume24hUsd,
       primaryPoolAddress: primaryPool?.address ?? null,
@@ -538,15 +612,25 @@ export async function buildExecutionPlan(
   }
 
   const observedPoolCount = rawPools.length;
-  const eligiblePools = rawPools
-    .filter((p) => p && Number.isFinite(p.reserveUsd) && p.reserveUsd >= MIN_ROUTABLE_POOL_USD)
-    .sort((a, b) => b.reserveUsd - a.reserveUsd || a.address.toLowerCase().localeCompare(b.address.toLowerCase()));
+  const aboveDustPools = rawPools.filter(
+    (p) => p && Number.isFinite(p.reserveUsd) && p.reserveUsd >= MIN_ROUTABLE_POOL_USD,
+  );
+  const filteredDustPoolCount = observedPoolCount - aboveDustPools.length;
+
+  const stdAboveDust = aboveDustPools.filter((p) => isStandardSettlementPool(p, token.symbol));
+  const activeStdAboveDust = stdAboveDust.filter((p) => !isDormantGhostPool(p));
+  const cleanAboveDust = activeStdAboveDust.length > 0 ? activeStdAboveDust : stdAboveDust;
+
+  const eligiblePools = [...cleanAboveDust].sort(
+    (a, b) => b.reserveUsd - a.reserveUsd || a.address.toLowerCase().localeCompare(b.address.toLowerCase()),
+  );
 
   const eligiblePoolCount = eligiblePools.length;
-  const filteredDustPoolCount = observedPoolCount - eligiblePoolCount;
+  const filteredExoticOrGhostPoolCount = aboveDustPools.length - eligiblePoolCount;
 
-  // Liquidity-weighted reference price across eligible pools (fallback to rawPools if all filtered)
-  const priceSourcePools = (eligiblePools.length > 0 ? eligiblePools : rawPools).filter(
+  // Liquidity-weighted reference price across eligible pools (fallback to clean settlement or rawPools if all filtered)
+  const fallbackClean = selectCleanSettlementPools(rawPools, token.symbol).cleanPools;
+  const priceSourcePools = (eligiblePools.length > 0 ? eligiblePools : fallbackClean.length > 0 ? fallbackClean : rawPools).filter(
     (p) => p && Number.isFinite(p.tokenPriceUsd) && p.tokenPriceUsd > 0,
   );
   const weightedPriceSum = priceSourcePools.reduce((s, p) => s + p.tokenPriceUsd * safeReserveWeight(p.reserveUsd), 0);
@@ -580,7 +664,10 @@ export async function buildExecutionPlan(
   if (eligiblePoolCount === 0) {
     const executionRegime: ExecutionRegime = "NO_LIQUIDITY";
     const clipRounded = round(clipUsd, 2);
-    const summary = `No routable Base DEX pools (>= $${MIN_ROUTABLE_POOL_USD} TVL) found for ${token.symbol}; ${filteredDustPoolCount > 0 ? `${filteredDustPoolCount} sub-$${MIN_ROUTABLE_POOL_USD} dust pool(s) excluded. ` : ""}Do not submit market or TWAP orders.`;
+    const exclParts: string[] = [];
+    if (filteredDustPoolCount > 0) exclParts.push(`${filteredDustPoolCount} sub-$${MIN_ROUTABLE_POOL_USD} dust pool(s)`);
+    if (filteredExoticOrGhostPoolCount > 0) exclParts.push(`${filteredExoticOrGhostPoolCount} exotic/ghost counterparty pool(s)`);
+    const summary = `No routable Base DEX settlement pools (>= $${MIN_ROUTABLE_POOL_USD} TVL) found for ${token.symbol}; ${exclParts.length > 0 ? `${exclParts.join(" and ")} excluded. ` : ""}Do not submit market or TWAP orders.`;
 
     const digestPayload = {
       schemaVersion: ANALYTICS_SCHEMA_VERSION,
@@ -624,6 +711,7 @@ export async function buildExecutionPlan(
         observedPoolCount,
         eligiblePoolCount: 0,
         filteredDustPoolCount,
+        filteredExoticOrGhostPoolCount,
         totalEligibleLiquidityUsd: 0,
         totalOneSidedDepthUsd: 0,
         crossPoolSpreadBps: 0,
@@ -839,6 +927,7 @@ export async function buildExecutionPlan(
       observedPoolCount,
       eligiblePoolCount,
       filteredDustPoolCount,
+      filteredExoticOrGhostPoolCount,
       totalEligibleLiquidityUsd: round(rawTotalLiquidity, 2),
       totalOneSidedDepthUsd: round(totalDepth, 2),
       crossPoolSpreadBps,

@@ -63,8 +63,8 @@ AI agents researching Coinbase B20 tokenized stocks on Base hit two hidden traps
 
 Live zero-CDN terminal: https://base-stock-sentinel-mcp.yan8925298.workers.dev
 
-2/3 What's new in v0.2.0 (`stock_execution_plan`):
-Using KKT concavity optimization on constant-product pool depths (dx_i ∝ R_i), it equalizes marginal output and average slippage across routable Base pools (>= $500 TVL) & computes TWAP tranches when impact exceeds your bps budget — outputting exact Naive vs Split vs TWAP USD savings + SHA-256 planDigest.
+2/3 Core financial engineering in v0.3.0 (`stock_execution_plan` + Settlement Pool Quarantine):
+Using KKT concavity optimization on constant-product pool depths (dx_i ∝ R_i), it quarantines unroutable meme-counterparty & dormant ghost-TVL V4 hooks, equalizes marginal output across verified Base USDC/WETH pools (>= $500 TVL), and computes TWAP tranches + SHA-256 planDigest.
 
 3/3 Built 100% read-only & non-custodial (zero private keys, zero trade execution, not investment advice).
 

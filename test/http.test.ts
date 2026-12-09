@@ -861,5 +861,81 @@ describe("Base Stock Sentinel HTTP, x402 v2, OpenAPI, MCP & Terminal", () => {
     );
     expect(paidUnknown.status).toBe(404);
     expect(paidUnknown.headers.get("PAYMENT-RESPONSE")).toBeNull();
+
+    // 5) ?sample=true with explicit demo:false fetches live catalog & pools even for fixture symbols (e.g. NVDAc live dividend drift), while THINc stays synthetic trap
+    const liveNvdaToken = {
+      ...sndkToken,
+      contract_address: "0xb20000000000000000000078ee7ce2fE4908108C",
+      symbol: "NVDAc",
+      name: "NVIDIA Corporation",
+      multiplier: 1.0005379395763694,
+    };
+    const mockLiveNvda = (async (input: string | URL | Request) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (u === "https://api.coinbase.com/v1/tokenized-stocks") {
+        return Response.json({ tokens: [liveNvdaToken], next_page_token: null });
+      }
+      if (u === "https://api.coinbase.com/v1/tokenized-stocks/chains") {
+        return Response.json({ chains: [{ chain_id: "8453", chain: "base" }] });
+      }
+      if (u.includes("api.geckoterminal.com")) {
+        return Response.json({
+          data: [
+            {
+              id: "base_0xnvda1",
+              type: "pool",
+              attributes: {
+                address: "0xf668e21993f0acd7ab00bb1cfbaed0df28a3c8ec",
+                name: "NVDAc / USDC",
+                base_token_price_usd: "128.55",
+                reserve_in_usd: "1950000",
+                volume_usd: { h24: "9100000" },
+                fdv_usd: "10270000",
+                price_change_percentage: { h24: "0.8" },
+                transactions: { h24: { buys: 2100, sells: 2050, unique_traders: 950 } },
+              },
+              relationships: {
+                base_token: { data: { id: `base_${liveNvdaToken.contract_address.toLowerCase()}`, type: "token" } },
+                dex: { data: { id: "aero-slipstream-base", type: "dex" } },
+              },
+            },
+          ],
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    clearCoinbaseCache();
+    clearGeckoCache();
+    const liveNvdaRes = await handle(
+      new Request("https://b20.test/api/stock-inspect?sample=true", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ query: "NVDAc", demo: false }),
+      }),
+      ENV,
+      mockLiveNvda,
+    );
+    expect(liveNvdaRes.status).toBe(200);
+    const liveNvdaJson = (await liveNvdaRes.json()) as {
+      dataSource: string;
+      pricing: { multiplier: number; multiplierDriftBps: number; dexPriceUsd: number };
+    };
+    expect(liveNvdaJson.dataSource).toBe("live");
+    expect(liveNvdaJson.pricing.multiplier).toBeCloseTo(1.00053794, 6);
+    expect(liveNvdaJson.pricing.multiplierDriftBps).toBe(5);
+    expect(liveNvdaJson.pricing.dexPriceUsd).toBe(128.55);
+
+    const trapInLiveMode = await handle(
+      new Request("https://b20.test/api/stock-inspect?sample=true", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ query: "THINc", demo: false }),
+      }),
+      ENV,
+      mustNotFetch,
+    );
+    expect(trapInLiveMode.status).toBe(200);
+    expect(((await trapInLiveMode.json()) as { risk: { level: string } }).risk.level).toBe("CRITICAL");
   });
 });

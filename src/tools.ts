@@ -111,7 +111,12 @@ export async function runPaidTool(
 ): Promise<unknown> {
   const isSample = args.sample === true;
   const explicitDemo = args.demo === true;
-  const demo = isSample || explicitDemo;
+  const explicitLive = args.demo === false;
+  const demo = explicitLive ? false : isSample || explicitDemo;
+  const isSyntheticTrapQuery = (q: string): boolean => {
+    const lower = q.trim().toLowerCase();
+    return lower === "thinc" || lower === "thin" || lower === SYNTHETIC_FIXTURE_ADDR;
+  };
 
   if (tool === "stock_inspect") {
     const explicitQuery = typeof args.query === "string" && args.query.trim() ? args.query.trim() : "";
@@ -121,7 +126,12 @@ export async function runPaidTool(
     }
     const clean = validateStockQuery(rawQuery);
 
-    if (isSample && !explicitDemo) {
+    if (explicitLive && isSyntheticTrapQuery(clean)) {
+      const cat = await fetchB20Catalog({ demo: true }, fetcher);
+      return inspectOne(clean, true, fetcher, cat);
+    }
+
+    if (isSample && !explicitDemo && !explicitLive) {
       const fixtureMatch = resolveToken(clean, FIXTURE_TOKENS, false);
       if (fixtureMatch) {
         const cat = await fetchB20Catalog({ demo: true }, fetcher);
@@ -154,9 +164,11 @@ export async function runPaidTool(
 
     const useDemo = explicitDemo
       ? true
-      : isSample
-        ? validated.every((q) => resolveToken(q, FIXTURE_TOKENS, false) !== null)
-        : false;
+      : explicitLive
+        ? false
+        : isSample
+          ? validated.every((q) => resolveToken(q, FIXTURE_TOKENS, false) !== null)
+          : false;
 
     const catalog = await fetchB20Catalog({ demo: useDemo }, fetcher);
     const reports: StockInspectReport[] = [];
@@ -206,9 +218,11 @@ export async function runPaidTool(
 
     const useDemo = explicitDemo
       ? true
-      : isSample
-        ? resolveToken(clean, FIXTURE_TOKENS, false) !== null
-        : false;
+      : explicitLive
+        ? isSyntheticTrapQuery(clean)
+        : isSample
+          ? resolveToken(clean, FIXTURE_TOKENS, false) !== null
+          : false;
 
     const catalog = await fetchB20Catalog({ demo: useDemo }, fetcher);
     const token = resolveOrSyntheticToken(clean, catalog.tokens, !useDemo);

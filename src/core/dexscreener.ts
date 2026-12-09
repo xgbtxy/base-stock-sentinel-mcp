@@ -4,7 +4,6 @@ export const DEXSCREENER_TOKENS_PREFIX = "https://api.dexscreener.com/latest/dex
 export const DEXSCREENER_SEARCH_PREFIX = "https://api.dexscreener.com/latest/dex/search?q=";
 
 const FETCH_TIMEOUT_MS = 8_000;
-const USER_AGENT = "base-stock-sentinel-mcp/0.3.0 (+https://github.com/xgbtxy/base-stock-sentinel-mcp)";
 
 function num(v: unknown, fallback = 0): number {
   if (typeof v === "number") return Number.isFinite(v) ? v : fallback;
@@ -125,7 +124,7 @@ async function fetchDexScreenerUrl(
   try {
     const res = await fetcher(url, {
       method: "GET",
-      headers: { accept: "application/json", "user-agent": USER_AGENT },
+      headers: { accept: "application/json" },
       signal: controller.signal,
     });
     if (!res.ok) return { ok: false, pools: [] };
