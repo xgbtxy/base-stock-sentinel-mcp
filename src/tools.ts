@@ -42,7 +42,7 @@ export const TOOL_DESCRIPTIONS: Record<PaidTool, string> = {
   stock_compare:
     "Compare 2 to 5 distinct Base B20 tokenized stocks side by side across liquidity depth, cross-pool spread, multiplier drift, and composite risk. Returns JSON with ranked candidates, recommendedRoute, noSafePick guard, highestRiskWarning, and SHA-256 comparisonDigest. Errors if fewer than 2 distinct valid stocks are provided.",
   multiplier_radar:
-    "Scan the full paginated Coinbase Base B20 catalog of over 470 tokenized stocks to detect corporate-action multiplier drift from reinvested dividends or stock splits. Returns JSON with summary counts, drift-ranked items, corporateActionClass, and topSupplyLeaders. Returns an empty items array when no token matches the filter.",
+    "Scan the full paginated Coinbase Base B20 catalog of over 490 tokenized stocks to detect corporate-action multiplier drift from reinvested dividends or stock splits. Returns JSON with summary counts, drift-ranked items, corporateActionClass, and topSupplyLeaders. Returns an empty items array when no token matches the filter.",
   stock_execution_plan:
     "Compute a read-only KKT optimal multi-pool Base DEX split and TWAP schedule for a B20 tokenized stock order. Returns JSON with executionRegime, pool allocations, Naive vs Split vs TWAP bps and USD savings, multiplierAdvisory, and SHA-256 planDigest. Errors on invalid query or out-of-range clip_usd or max_slippage_bps.",
 };

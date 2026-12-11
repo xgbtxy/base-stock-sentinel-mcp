@@ -119,7 +119,7 @@ export function discoveryManifest(
       url: `${safeOrigin}/api/catalog`,
       priceUsd: "0",
       paid: false,
-      description: "Free full paginated Coinbase Base B20 catalog (470+ tokenized stocks) + corporate-action multiplier drift highlights",
+      description: "Free full paginated Coinbase Base B20 catalog (490+ tokenized stocks) + corporate-action multiplier drift highlights",
     },
     "/openapi.json": {
       method: "GET",
