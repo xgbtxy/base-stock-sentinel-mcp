@@ -981,4 +981,92 @@ describe("Base Stock Sentinel HTTP, x402 v2, OpenAPI, MCP & Terminal", () => {
     expect(mcpFail.headers.get("PAYMENT-REQUIRED")).toBeTruthy();
     expect(((await mcpFail.json()) as { error: string }).error).toContain("HTTP 502");
   });
+
+  it("supports @x402/mcp _meta['x402/payment'] (object & base64) and emits result._meta['x402/payment-response']", async () => {
+    const paymentObj = { x402Version: 2, payload: { sig: "0xmcp_b20" } };
+
+    // 1) Object _meta["x402/payment"] without HTTP payment header
+    const { f: f1, calls: c1 } = facilitatorAndUpstream(true);
+    const resObj = await handle(
+      postMcp({
+        jsonrpc: "2.0",
+        id: 51,
+        method: "tools/call",
+        params: {
+          name: "stock_execution_plan",
+          arguments: { query: "GOOGLc", clip_usd: 25000, max_slippage_bps: 150 },
+          _meta: { "x402/payment": paymentObj },
+        },
+      }),
+      ENV,
+      f1,
+    );
+    expect(resObj.status).toBe(200);
+    expect(c1.some((u) => u.endsWith("/verify"))).toBe(true);
+    expect(c1.some((u) => u.endsWith("/settle"))).toBe(true);
+    expect(JSON.parse(atob(resObj.headers.get("PAYMENT-RESPONSE")!)).transaction).toBe("0xbase_tx_123");
+    const jsonObj = (await resObj.json()) as { result: { content: Array<{ text: string }>; _meta: Record<string, unknown> } };
+    expect(jsonObj.result._meta["x402/payment-response"]).toEqual({ success: true, transaction: "0xbase_tx_123" });
+    expect(JSON.parse(jsonObj.result.content[0].text).executionRegime).toBe("TWAP_REQUIRED");
+
+    // 2) Base64 _meta["x402/payment"] without HTTP payment header
+    const { f: f2, calls: c2 } = facilitatorAndUpstream(true);
+    const resB64 = await handle(
+      postMcp({
+        jsonrpc: "2.0",
+        id: 52,
+        method: "tools/call",
+        params: {
+          name: "stock_inspect",
+          arguments: { query: "NVDAc", demo: true },
+          _meta: { "x402/payment": payHeader },
+        },
+      }),
+      ENV,
+      f2,
+    );
+    expect(resB64.status).toBe(200);
+    expect(c2.some((u) => u.endsWith("/settle"))).toBe(true);
+    const jsonB64 = (await resB64.json()) as { result: { _meta: Record<string, unknown> } };
+    expect(jsonB64.result._meta["x402/payment-response"]).toEqual({ success: true, transaction: "0xbase_tx_123" });
+
+    // 3) Malformed _meta["x402/payment"] returns 402 without hitting facilitator
+    const { f: fBad, calls: cBad } = facilitatorAndUpstream(true);
+    const badRes = await handle(
+      postMcp({
+        jsonrpc: "2.0",
+        id: 53,
+        method: "tools/call",
+        params: {
+          name: "stock_inspect",
+          arguments: { query: "NVDAc", demo: true },
+          _meta: { "x402/payment": "%%%malformed%%%" },
+        },
+      }),
+      ENV,
+      fBad,
+    );
+    expect(badRes.status).toBe(402);
+    expect(cBad).toEqual([]);
+
+    // 4) SSRF/validation error with _meta["x402/payment"] never settles
+    const { f: fSsrf, calls: cSsrf } = facilitatorAndUpstream(true);
+    const ssrfRes = await handle(
+      postMcp({
+        jsonrpc: "2.0",
+        id: 54,
+        method: "tools/call",
+        params: {
+          name: "stock_execution_plan",
+          arguments: { query: "GOOGLc", clip_usd: 10 },
+          _meta: { "x402/payment": paymentObj },
+        },
+      }),
+      ENV,
+      fSsrf,
+    );
+    expect(ssrfRes.headers.get("PAYMENT-RESPONSE")).toBeNull();
+    expect(cSsrf.some((u) => u.endsWith("/settle"))).toBe(false);
+    expect(cSsrf.some((u) => u.endsWith("/verify"))).toBe(true);
+  });
 });

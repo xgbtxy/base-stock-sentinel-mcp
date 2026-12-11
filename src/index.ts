@@ -13,13 +13,17 @@ import {
   TOOL_DESCRIPTIONS,
   type PaidTool,
 } from "./tools.js";
+import { BAZAAR_EXTENSION_KEY, buildResourceServiceMetadata, declareBazaarExtension } from "./bazaar.js";
+import { API_SCHEMAS } from "./schemas.js";
 import {
   buildRequirements,
+  encodeUtf8Base64,
   isFreeDryRun,
   isValidAddress,
   paymentRequiredResponse,
   PLACEHOLDER_PAY_TO,
   type PaymentRequirements,
+  type ResourceServiceMetadata,
   type SettleOutcome,
   USDC_BASE,
   usdToAtomic,
@@ -54,15 +58,19 @@ export type Env = X402Env & { CONTACT_EMAIL?: string };
 interface RpcCall {
   id?: unknown;
   method?: string;
-  params?: { name?: string; arguments?: { sample?: unknown } };
+  params?: { name?: string; arguments?: { sample?: unknown }; _meta?: Record<string, unknown> };
 }
 
 function hasRpcRequestId(id: unknown): boolean {
   return typeof id === "string" || (typeof id === "number" && Number.isInteger(id));
 }
 
-/** Returns the paid tool name an MCP JSON-RPC request would invoke, or null if free. */
-function paidToolOf(body: unknown): PaidTool | null {
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/** Returns the paid tool name, JSON-RPC id, and optional MCP `_meta["x402/payment"]` for a request, or null if free. */
+function paidCallOf(body: unknown): { id: string | number; tool: PaidTool; mcpPaymentMeta?: unknown } | null {
   const calls: RpcCall[] = Array.isArray(body) ? body : [body as RpcCall];
   for (const c of calls) {
     if (
@@ -71,7 +79,13 @@ function paidToolOf(body: unknown): PaidTool | null {
       isPaidTool(c.params?.name) &&
       c.params?.arguments?.sample !== true
     ) {
-      return c.params!.name as PaidTool;
+      const meta = isPlainRecord(c.params?._meta) ? c.params._meta : undefined;
+      const hasMcpPayment = meta !== undefined && Object.prototype.hasOwnProperty.call(meta, "x402/payment");
+      return {
+        id: c.id as string | number,
+        tool: c.params!.name as PaidTool,
+        ...(hasMcpPayment ? { mcpPaymentMeta: meta["x402/payment"] } : {}),
+      };
     }
   }
   return null;
@@ -198,183 +212,6 @@ export function discoveryManifest(
   };
 }
 
-const API_SCHEMAS: Record<PaidTool, { req: unknown; res: unknown }> = {
-  stock_inspect: {
-    req: {
-      type: "object",
-      properties: {
-        query: {
-          type: "string",
-          minLength: 1,
-          maxLength: 64,
-          description: "Base B20 tokenized stock ticker (e.g. NVDAc, GOOGLc, MSTRc) or 0x contract address",
-        },
-        demo: {
-          type: "boolean",
-          description: "Optional: use built-in deterministic 5-stock fixture dataset",
-        },
-      },
-      required: ["query"],
-    },
-    res: {
-      type: "object",
-      properties: {
-        schemaVersion: { type: "string" },
-        dataSource: { type: "string" },
-        token: { type: "object" },
-        pricing: { type: "object" },
-        liquidity: { type: "object" },
-        slippage: { type: "object" },
-        risk: { type: "object" },
-        routing: { type: "object" },
-        pools: { type: "array", items: { type: "object" } },
-        decisionDigest: { type: "string" },
-        disclaimer: { type: "string" },
-      },
-      required: ["token", "pricing", "liquidity", "slippage", "risk", "routing", "decisionDigest"],
-    },
-  },
-  stock_compare: {
-    req: {
-      type: "object",
-      properties: {
-        queries: {
-          type: "array",
-          minItems: 2,
-          maxItems: 5,
-          items: { type: "string", minLength: 1, maxLength: 64 },
-          description: "2 to 5 Base B20 tickers or 0x contract addresses to compare side-by-side",
-        },
-        demo: {
-          type: "boolean",
-          description: "Optional: use built-in deterministic 5-stock fixture dataset",
-        },
-      },
-      required: ["queries"],
-    },
-    res: {
-      type: "object",
-      properties: {
-        schemaVersion: { type: "string" },
-        count: { type: "integer" },
-        ranked: { type: "array", items: { type: "object" } },
-        recommendedRoute: { type: ["object", "null"] },
-        noSafePick: { type: "boolean" },
-        highestRiskWarning: { type: "object" },
-        comparisonDigest: { type: "string" },
-        disclaimer: { type: "string" },
-      },
-      required: ["count", "ranked", "noSafePick", "highestRiskWarning", "comparisonDigest"],
-    },
-  },
-  multiplier_radar: {
-    req: {
-      type: "object",
-      properties: {
-        only_adjusted: {
-          type: "boolean",
-          description: "If true, return only B20 stocks with corporate-action multiplier != 1",
-        },
-        min_drift_bps: {
-          type: "number",
-          minimum: 0,
-          description: "Minimum multiplier drift in basis points",
-        },
-        limit: {
-          type: "integer",
-          minimum: 1,
-          maximum: 500,
-          description: "Max B20 tokens to return (default 25)",
-        },
-        search: {
-          type: "string",
-          maxLength: 64,
-          description: "Optional ticker, issuer name, or ISIN substring filter",
-        },
-        demo: {
-          type: "boolean",
-          description: "Optional: use built-in deterministic 5-stock fixture dataset",
-        },
-      },
-    },
-    res: {
-      type: "object",
-      properties: {
-        schemaVersion: { type: "string" },
-        dataSource: { type: "string" },
-        summary: { type: "object" },
-        items: { type: "array", items: { type: "object" } },
-        topSupplyLeaders: { type: "array", items: { type: "object" } },
-        disclaimer: { type: "string" },
-      },
-      required: ["summary", "items", "topSupplyLeaders"],
-    },
-  },
-  stock_execution_plan: {
-    req: {
-      type: "object",
-      properties: {
-        query: {
-          type: "string",
-          minLength: 1,
-          maxLength: 64,
-          description: "Base B20 tokenized stock ticker (e.g. NVDAc, GOOGLc, MSTRc) or 0x contract address",
-        },
-        clip_usd: {
-          type: "number",
-          minimum: 100,
-          maximum: 500000,
-          default: 25000,
-          description: "Target USD order notional to split across Base DEX pools (100..500000, default 25000)",
-        },
-        max_slippage_bps: {
-          type: "number",
-          minimum: 10,
-          maximum: 1000,
-          default: 150,
-          description: "Maximum tolerated slippage budget in basis points (10..1000, default 150 = 1.50%)",
-        },
-        demo: {
-          type: "boolean",
-          description: "Optional: use built-in deterministic 5-stock fixture dataset",
-        },
-      },
-      required: ["query"],
-    },
-    res: {
-      type: "object",
-      properties: {
-        schemaVersion: { type: "string" },
-        dataSource: { type: "string" },
-        executable: { type: "boolean" },
-        executionRegime: { type: "string", enum: ["SINGLE_CLIP_OPTIMAL", "TWAP_REQUIRED", "NO_LIQUIDITY"] },
-        token: { type: "object" },
-        orderParams: { type: "object" },
-        liquidityFilter: { type: "object" },
-        mathProofSummary: { type: "object" },
-        allocations: { type: "array", items: { type: "object" } },
-        strategies: { type: "object" },
-        multiplierAdvisory: { type: "object" },
-        summary: { type: "string" },
-        planDigest: { type: "string" },
-        disclaimer: { type: "string" },
-      },
-      required: [
-        "executable",
-        "executionRegime",
-        "token",
-        "orderParams",
-        "liquidityFilter",
-        "allocations",
-        "strategies",
-        "multiplierAdvisory",
-        "summary",
-        "planDigest",
-      ],
-    },
-  },
-};
-
 export function openApiSpec(origin: string, env: Env) {
   const paths: Record<string, unknown> = {};
   for (const [path, tool] of Object.entries(API_ROUTES)) {
@@ -424,6 +261,9 @@ interface PendingSettlement {
   run: () => Promise<SettleOutcome>;
   req: PaymentRequirements;
   builderCode?: string;
+  extraExtensions?: Record<string, unknown>;
+  resourceMetadata?: ResourceServiceMetadata;
+  mcpCallId?: string | number;
 }
 
 async function gatePayment(
@@ -431,30 +271,79 @@ async function gatePayment(
   env: Env,
   tool: PaidTool,
   fetcher: typeof fetch,
+  transport: "http" | "mcp",
+  hasMcpPayment = false,
+  mcpPaymentMeta?: unknown,
 ): Promise<{ blocked: Response } | { settlement: PendingSettlement | null }> {
   if (isFreeDryRun(env)) return { settlement: null };
   const req = buildRequirements(env, PRICES[tool], request.url, `base-stock-sentinel-mcp tool ${tool}`);
   const builderCode = resolveBuilderCode(env.BASE_BUILDER_CODE).code;
-  if (!request.headers.get("PAYMENT-SIGNATURE") && !request.headers.get("X-PAYMENT")) {
-    return { blocked: paymentRequiredResponse(req, "payment required", builderCode) };
+  const bazaar = { [BAZAAR_EXTENSION_KEY]: declareBazaarExtension(tool, transport) };
+  const resourceMeta = buildResourceServiceMetadata(request.url);
+  if (!request.headers.get("PAYMENT-SIGNATURE") && !request.headers.get("X-PAYMENT") && !hasMcpPayment) {
+    return { blocked: paymentRequiredResponse(req, "payment required", builderCode, bazaar, resourceMeta) };
   }
-  const v = await verifyPayment(env, request.headers, req, fetcher);
-  if (!v.ok) return { blocked: paymentRequiredResponse(req, v.error, builderCode) };
-  return { settlement: { run: v.settle, req, builderCode } };
+  const v = await verifyPayment(env, request.headers, req, fetcher, mcpPaymentMeta);
+  if (!v.ok) return { blocked: paymentRequiredResponse(req, v.error, builderCode, bazaar, resourceMeta) };
+  return { settlement: { run: v.settle, req, builderCode, extraExtensions: bazaar, resourceMetadata: resourceMeta } };
+}
+
+function injectMcpPaymentReceipt(
+  item: unknown,
+  receipt: Record<string, unknown>,
+  targetCallId?: string | number,
+): unknown {
+  if (!isPlainRecord(item) || ("error" in item && item.error) || !isPlainRecord(item.result)) {
+    return item;
+  }
+  if (targetCallId !== undefined && item.id !== targetCallId) {
+    return item;
+  }
+  const existingMeta = isPlainRecord(item.result._meta) ? item.result._meta : {};
+  return {
+    ...item,
+    result: {
+      ...item.result,
+      _meta: {
+        ...existingMeta,
+        "x402/payment-response": receipt,
+      },
+    },
+  };
 }
 
 async function attachSettlement(
   res: Response,
   settlement: PendingSettlement | null,
+  isMcp = false,
 ): Promise<Response> {
   if (!settlement) return res;
   const settled = await settlement.run();
   if (!settled.ok) {
-    return paymentRequiredResponse(settlement.req, settled.error, settlement.builderCode);
+    return paymentRequiredResponse(
+      settlement.req,
+      settled.error,
+      settlement.builderCode,
+      settlement.extraExtensions,
+      settlement.resourceMetadata,
+    );
   }
   const h = new Headers(res.headers);
-  h.set("PAYMENT-RESPONSE", btoa(JSON.stringify(settled.receipt)));
-  return new Response(res.body, { status: res.status, headers: h });
+  h.set("PAYMENT-RESPONSE", encodeUtf8Base64(JSON.stringify(settled.receipt)));
+  if (isMcp && (h.get("content-type") || "").includes("application/json")) {
+    const rawBody = await res.text();
+    try {
+      const parsed: unknown = JSON.parse(rawBody);
+      const updated = Array.isArray(parsed)
+        ? parsed.map((item) => injectMcpPaymentReceipt(item, settled.receipt, settlement.mcpCallId))
+        : injectMcpPaymentReceipt(parsed, settled.receipt, settlement.mcpCallId);
+      h.delete("content-length");
+      return new Response(JSON.stringify(updated), { status: res.status, statusText: res.statusText, headers: h });
+    } catch {
+      return new Response(rawBody, { status: res.status, statusText: res.statusText, headers: h });
+    }
+  }
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
 }
 
 async function shouldSettleMcpResponse(res: Response): Promise<boolean> {
@@ -590,7 +479,7 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
     const sampleQuery = url.searchParams.get("sample") === "true";
     let settlement: PendingSettlement | null = null;
     if (!sampleQuery) {
-      const gate = await gatePayment(request, env, apiTool, fetcher);
+      const gate = await gatePayment(request, env, apiTool, fetcher, "http");
       if ("blocked" in gate) return gate.blocked;
       settlement = gate.settlement;
     }
@@ -638,9 +527,18 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
   }
 
   let settlement: PendingSettlement | null = null;
-  const tool = paidToolOf(parsed);
-  if (tool) {
-    const gate = await gatePayment(request, env, tool, fetcher);
+  const paidCall = paidCallOf(parsed);
+  if (paidCall) {
+    const hasMcpPayment = Object.prototype.hasOwnProperty.call(paidCall, "mcpPaymentMeta");
+    const gate = await gatePayment(
+      request,
+      env,
+      paidCall.tool,
+      fetcher,
+      "mcp",
+      hasMcpPayment,
+      paidCall.mcpPaymentMeta,
+    );
     if ("blocked" in gate) return gate.blocked;
     if (Array.isArray(parsed) && parsed.length > 1) {
       return Response.json(
@@ -652,7 +550,7 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
         { status: 400 },
       );
     }
-    settlement = gate.settlement;
+    settlement = gate.settlement ? { ...gate.settlement, mcpCallId: paidCall.id } : null;
   }
 
   const server = buildServer(fetcher);
@@ -665,7 +563,7 @@ async function route(request: Request, env: Env, fetcher: typeof fetch): Promise
   if (settlement && !(await shouldSettleMcpResponse(res))) {
     return res;
   }
-  return attachSettlement(res, settlement);
+  return attachSettlement(res, settlement, true);
 }
 
 export default {

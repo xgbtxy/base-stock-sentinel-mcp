@@ -171,7 +171,8 @@ describe("base-stock-sentinel-mcp ERC-8021 HTTP & x402 integration", () => {
     const r402 = await handle(new Request("https://b20.test/api/stock-inspect", { method: "POST" }), ENV_BASE);
     expect(r402.status).toBe(402);
     const body402: any = await r402.json();
-    expect(body402.extensions).toBeUndefined();
+    expect(body402.extensions?.["builder-code"]).toBeUndefined();
+    expect(body402.extensions?.bazaar).toBeDefined();
     expect(JSON.parse(atob(r402.headers.get("PAYMENT-REQUIRED")!))).toEqual(body402);
 
     const well: any = await (await handle(new Request("https://b20.test/.well-known/x402"), ENV_BASE)).json();
@@ -189,7 +190,8 @@ describe("base-stock-sentinel-mcp ERC-8021 HTTP & x402 integration", () => {
     const rRest = await handle(new Request("https://b20.test/api/stock-execution-plan", { method: "POST" }), env);
     expect(rRest.status).toBe(402);
     const bodyRest: any = await rRest.json();
-    expect(bodyRest.extensions).toEqual({ "builder-code": declareBuilderCodeExtension("bc_b20_sentinel") });
+    expect(bodyRest.extensions?.["builder-code"]).toEqual(declareBuilderCodeExtension("bc_b20_sentinel"));
+    expect(bodyRest.extensions?.bazaar).toBeDefined();
     expect(JSON.parse(atob(rRest.headers.get("PAYMENT-REQUIRED")!))).toEqual(bodyRest);
 
     // MCP 402
@@ -287,7 +289,7 @@ describe("base-stock-sentinel-mcp ERC-8021 HTTP & x402 integration", () => {
     const env: Env = { ...ENV_BASE, BASE_BUILDER_CODE: "INVALID-CODE!" };
     const r402 = await handle(new Request("https://b20.test/api/stock-inspect", { method: "POST" }), env);
     expect(r402.status).toBe(402);
-    expect(((await r402.json()) as any).extensions).toBeUndefined();
+    expect(((await r402.json()) as any).extensions?.["builder-code"]).toBeUndefined();
 
     const health: any = await (await handle(new Request("https://b20.test/health"), env)).json();
     expect(health.builder_code).toEqual({

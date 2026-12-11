@@ -60,26 +60,61 @@ export function buildRequirements(
   };
 }
 
+export function encodeUtf8Base64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let bin = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(bin);
+}
+
+export function decodeUtf8Base64(b64: string): string {
+  const bin = atob(b64);
+  const bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+}
+
+export interface ResourceServiceMetadata {
+  serviceName?: string;
+  tags?: string[];
+  iconUrl?: string;
+}
+
 export function paymentRequiredResponse(
   req: PaymentRequirements,
   error = "payment required",
   builderCode?: string,
+  extraExtensions?: Record<string, unknown>,
+  resourceMetadata?: ResourceServiceMetadata,
 ): Response {
   const resolved = resolveBuilderCode(builderCode);
+  const extensions: Record<string, unknown> = {
+    ...(extraExtensions || {}),
+    ...(resolved.configured && resolved.code
+      ? { [BUILDER_CODE_EXTENSION_KEY]: declareBuilderCodeExtension(resolved.code) }
+      : {}),
+  };
   const body = {
     x402Version: 2,
     error,
-    resource: { url: req.resource, description: req.description, mimeType: "application/json" },
+    resource: {
+      url: req.resource,
+      description: req.description,
+      mimeType: "application/json",
+      ...(resourceMetadata?.serviceName ? { serviceName: resourceMetadata.serviceName } : {}),
+      ...(resourceMetadata?.tags?.length ? { tags: resourceMetadata.tags } : {}),
+      ...(resourceMetadata?.iconUrl ? { iconUrl: resourceMetadata.iconUrl } : {}),
+    },
     accepts: [req],
-    ...(resolved.configured && resolved.code
-      ? { extensions: { [BUILDER_CODE_EXTENSION_KEY]: declareBuilderCodeExtension(resolved.code) } }
-      : {}),
+    ...(Object.keys(extensions).length > 0 ? { extensions } : {}),
   };
   return new Response(JSON.stringify(body), {
     status: 402,
     headers: {
       "content-type": "application/json",
-      "PAYMENT-REQUIRED": btoa(JSON.stringify(body)),
+      "PAYMENT-REQUIRED": encodeUtf8Base64(JSON.stringify(body)),
     },
   });
 }
@@ -88,10 +123,25 @@ export function readPaymentHeader(headers: Headers): unknown | null {
   const raw = headers.get("PAYMENT-SIGNATURE") ?? headers.get("X-PAYMENT");
   if (!raw) return null;
   try {
-    return JSON.parse(atob(raw));
+    return JSON.parse(decodeUtf8Base64(raw));
   } catch {
     return null;
   }
+}
+
+export function parseMcpPaymentMeta(metaValue: unknown): unknown | null {
+  if (metaValue && typeof metaValue === "object" && !Array.isArray(metaValue)) {
+    return metaValue;
+  }
+  if (typeof metaValue === "string" && metaValue.trim().length > 0) {
+    try {
+      const parsed: unknown = JSON.parse(decodeUtf8Base64(metaValue.trim()));
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 export type SettleOutcome =
@@ -107,8 +157,10 @@ export async function verifyPayment(
   headers: Headers,
   req: PaymentRequirements,
   fetcher: typeof fetch = fetch,
+  mcpPaymentMeta?: unknown,
 ): Promise<VerifyResult> {
-  const payload = readPaymentHeader(headers);
+  const hasHttpHeader = headers.get("PAYMENT-SIGNATURE") !== null || headers.get("X-PAYMENT") !== null;
+  const payload = hasHttpHeader ? readPaymentHeader(headers) : parseMcpPaymentMeta(mcpPaymentMeta);
   if (!payload) return { ok: false, error: "missing or malformed payment header" };
 
   const expectedBuilderCode = resolveBuilderCode(env.BASE_BUILDER_CODE).code;
