@@ -37,8 +37,8 @@ Onchain tokenized equities on Base (**Coinbase B20 Tokenized Stocks**) introduce
 | `POST /api/stock-compare` / `stock_compare` | `$0.02` | Side-by-side comparison of 2–5 Base B20 stocks ranked by composite safety & executable depth, with `NO SAFE PICK` guard + SHA-256 `comparisonDigest` |
 | `POST /api/multiplier-radar` / `multiplier_radar` | `$0.01` | Full-catalog scan for corporate-action multiplier drift (`DIVIDEND_REINVEST` vs `SPLIT_OR_MAJOR_ADJUSTMENT`) and supply leaders |
 | `POST /api/stock-execution-plan` / `stock_execution_plan` | `$0.01` | Read-only KKT optimal multi-pool split (`dx_i ∝ R_i`) + TWAP tranching planner (`clip_usd` `100..500000`, `max_slippage_bps` `10..1000`): Naive Single-Pool vs Optimal Split vs TWAP bps/USD savings, B20 multiplier advisory & SHA-256 `planDigest` |
-| `POST /mcp` | Streamable HTTP | MCP tools with full `readOnlyHint`/`idempotentHint` annotations: `stock_inspect`, `stock_compare`, `multiplier_radar`, `stock_execution_plan`, plus free `sample_tools` |
-| `GET /.well-known/x402`, `/openapi.json`, `/llms.txt`, `/health` | Free (`$0`) | x402 v2 discovery manifest (`resources` + `endpoints` + `tools`), strict OpenAPI 3.1 + `x-payment-info` (`x402scan` / `gold-402` / `x402.new` compliant), AI agent discovery |
+| `POST /mcp` | Streamable HTTP | Dual-transport x402 MCP tools (`stock_inspect`, `stock_compare`, `multiplier_radar`, `stock_execution_plan`, plus free `sample_tools`) supporting both **AWS Bedrock AgentCore `CRYPTO_X402`** (`PAYMENT-SIGNATURE` / `PAYMENT-REQUIRED` HTTP headers) and **`@x402/mcp` JSON-RPC `_meta["x402/payment"]`** + **Bazaar v2** discovery |
+| `GET /.well-known/x402`, `/openapi.json`, `/llms.txt`, `/health` | Free (`$0`) | x402 v2 discovery manifest (`resources` + `endpoints` + `tools`), strict OpenAPI 3.1 + `x-payment-info` (`x402scan` / `PayAPI Market` / `HIVE402` compliant), AI agent discovery |
 
 Append `?sample=true` to any `POST /api/*` route or pass `{"sample": true}` in MCP `tools/call` for a free deterministic offline sample response.
 
